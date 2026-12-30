@@ -51,6 +51,9 @@ public static class RetryPolicy
     /// <summary>凭据类业务码（上游以 HTTP 200 + error 帧返回，<c>1001</c> 为凭据过期）。</summary>
     private static readonly string[] AuthCodes = ["1001", "1002", "1003"];
 
+    /// <summary>请求准入拒绝码（HTTP 403 携带，<c>4011</c>；<c>U002</c> 为文本标记）。</summary>
+    private static readonly string[] AdmissionCodes = ["4011"];
+
     /// <summary>
     /// 决策：<paramref name="sameAccountTries"/> 是本账号已经重试过几次（0 = 还没重试），
     /// <paramref name="retryAfter"/> 是上游 429 带回来的 Retry-After。
@@ -60,6 +63,12 @@ public static class RetryPolicy
     {
         var status = error.Status;
         var text = error.Message ?? "";
+
+        // 请求准入被拒（HTTP 403 + 4011/U002）：请求级错误，换号与冷却都无意义，直接把错误回给客户端
+        if (status == 403 && (error.Type == "access_rejected" ||
+                              HasAnyCode(text, AdmissionCodes) ||
+                              Mentions(text, "U002", "access_rejected")))
+            return RetryDecision.Stop();
 
         // 凭据被拒：换号并长冷却（调用方另行作废校验缓存）
         if (error.Type == "auth_error" || status is 401 or 403)

@@ -9,7 +9,9 @@ public sealed record ChatRequest(
     IReadOnlyList<ChatMessage> Messages,
     bool Stream,
     double? Temperature,
-    int? MaxTokens)
+    int? MaxTokens,
+    string? ToolsJson = null,
+    string? ToolChoiceJson = null)
 {
     /// <summary>取最后一条用户消息（上游适配器用作 prompt）。</summary>
     public string LastUserMessage =>
@@ -77,7 +79,14 @@ public static class ChatProtocol
             ? mt.GetInt32() : null;
         bool stream = root.TryGetProperty("stream", out var s) && StreamRequested(s);
 
-        return new ChatRequest(model!, list, stream, temperature, maxTokens);
+        // tools / tool_choice 原样保留为 JSON 文本，由上游适配器按目标协议映射
+        string? toolsJson = root.TryGetProperty("tools", out var toolsEl) &&
+                            toolsEl.ValueKind == JsonValueKind.Array
+            ? toolsEl.GetRawText() : null;
+        string? toolChoiceJson = root.TryGetProperty("tool_choice", out var choiceEl)
+            ? choiceEl.GetRawText() : null;
+
+        return new ChatRequest(model!, list, stream, temperature, maxTokens, toolsJson, toolChoiceJson);
     }
 
     /// <summary>
