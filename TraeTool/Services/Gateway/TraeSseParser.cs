@@ -156,6 +156,61 @@ public sealed class TraeSseParser
 
             ReadUsage(root);
 
+            // cloud_agent（create_agent_task）事件流：
+            //   thought     → 增量正文（thought 字段）/ 思考（reasoning_content）
+            //   history     → assistant 消息兜底正文 / 工具调用
+            //   token_usage → 用量（ReadUsage 已采集）
+            //   turn_completion / agent_status(completed) → 终止
+            if (evt.Equals("thought", StringComparison.OrdinalIgnoreCase))
+            {
+                // thought 帧正文取 thought 字段；兼容端点也会用 text 字段承载正文
+                var thought = root.TryGetProperty("thought", out var th) && th.ValueKind == JsonValueKind.String
+                    ? th.GetString() ?? ""
+                    : root.TryGetProperty("text", out var tx) && tx.ValueKind == JsonValueKind.String
+                        ? tx.GetString() ?? "" : "";
+                var reasoning = ReadReasoning(root);
+                SawText |= thought.Length > 0 || reasoning.Length > 0;
+                if (thought.Length == 0 && reasoning.Length == 0) return null;
+                return new UpstreamDelta(
+                    Content: thought.Length > 0 ? thought : null,
+                    Reasoning: reasoning.Length > 0 ? reasoning : null);
+            }
+
+            if (evt.Equals("history", StringComparison.OrdinalIgnoreCase))
+            {
+                var (text, tools) = ReadHistoryAssistant(root);
+                if (tools != null)
+                {
+                    SawToolCalls = true;
+                    return new UpstreamDelta(ToolCalls: tools);
+                }
+                if (text.Length > 0 && !SawText)
+                {
+                    SawText = true;
+                    return new UpstreamDelta(Content: text);
+                }
+                return null;
+            }
+
+            if (evt.Equals("token_usage", StringComparison.OrdinalIgnoreCase))
+                return null;
+
+            if (evt.Equals("turn_completion", StringComparison.OrdinalIgnoreCase))
+            {
+                SawDone = true;
+                if (string.IsNullOrEmpty(_finish)) _finish = "stop";
+                return null;
+            }
+
+            if (evt.Equals("agent_status", StringComparison.OrdinalIgnoreCase))
+            {
+                if (root.TryGetProperty("agents", out var agents) && agents.ValueKind == JsonValueKind.Array)
+                    foreach (var ag in agents.EnumerateArray())
+                        if (ag.TryGetProperty("status", out var st) && st.ValueKind == JsonValueKind.String &&
+                            st.GetString() == "completed") SawDone = true;
+                return null;
+            }
+
             // 输出帧：response = 正文，reasoning / reasoning_content = 思考，tool_calls = 工具
             if (root.TryGetProperty("response", out var responseEl) && responseEl.ValueKind == JsonValueKind.String)
             {
@@ -261,6 +316,52 @@ public sealed class TraeSseParser
                 return el.GetString() ?? "";
         }
         return "";
+    }
+
+    /// <summary>
+    /// 从 history 帧取 assistant 正文与工具调用。history_data.messages 是字符串化 JSON，
+    /// 内含 raw_messages[]；仅取 role=assistant 的文本块与 tool_calls。
+    /// </summary>
+    private static (string Text, string? Tools) ReadHistoryAssistant(JsonElement root)
+    {
+        if (!root.TryGetProperty("history_data", out var hd) || hd.ValueKind != JsonValueKind.Object)
+            return ("", null);
+        if (!hd.TryGetProperty("messages", out var msgsEl) || msgsEl.ValueKind != JsonValueKind.String)
+            return ("", null);
+        var msgsJson = msgsEl.GetString();
+        if (string.IsNullOrEmpty(msgsJson)) return ("", null);
+
+        try
+        {
+            using var mdoc = JsonDocument.Parse(msgsJson);
+            if (mdoc.RootElement.ValueKind != JsonValueKind.Object ||
+                !mdoc.RootElement.TryGetProperty("raw_messages", out var raw) ||
+                raw.ValueKind != JsonValueKind.Array)
+                return ("", null);
+
+            var sb = new StringBuilder();
+            string? tools = null;
+            foreach (var m in raw.EnumerateArray())
+            {
+                var role = m.TryGetProperty("role", out var r) && r.ValueKind == JsonValueKind.String
+                    ? r.GetString() : null;
+                if (!string.Equals(role, "assistant", StringComparison.OrdinalIgnoreCase)) continue;
+
+                if (m.TryGetProperty("content", out var content) && content.ValueKind == JsonValueKind.Array)
+                    foreach (var seg in content.EnumerateArray())
+                        if (seg.TryGetProperty("text", out var tx) && tx.ValueKind == JsonValueKind.String)
+                            sb.Append(tx.GetString());
+
+                if (m.TryGetProperty("tool_calls", out var tc) && tc.ValueKind == JsonValueKind.Array &&
+                    tc.GetArrayLength() > 0)
+                    tools = tc.GetRawText();
+            }
+            return (sb.ToString(), tools);
+        }
+        catch (JsonException)
+        {
+            return ("", null);
+        }
     }
 
     /// <summary>工具调用：原样保留 JSON（客户端按自己的协议再加工）。</summary>

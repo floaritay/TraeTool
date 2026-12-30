@@ -80,7 +80,7 @@ public sealed class TraeUsageClient
         string token, string? session, UsageWindow window)
     {
         var items = new List<UsageSessionRecord>();
-        const int pageSize = 50;
+        const int pageSize = 20;   // 上游 v2 接口 page_size 上限 20
         const int maxPages = 50;
         for (var day = window.Start.Date; day <= window.End.Date; day = day.AddDays(1))
         {
@@ -228,8 +228,16 @@ public sealed class TraeUsageClient
         req.Headers.TryAddWithoutValidation("Authorization", "Cloud-IDE-JWT " + token);
         if (!string.IsNullOrEmpty(session))
             req.Headers.TryAddWithoutValidation("Cookie", "X-Cloudide-Session=" + session);
+        // 官网控制台按 Web 路由校验：浏览器 UA + sec-fetch，且不带 IDE 客户端指纹头
+        req.Headers.TryAddWithoutValidation("Accept", "application/json, text/plain, */*");
+        req.Headers.TryAddWithoutValidation("Accept-Language", "zh-CN,zh;q=0.9");
+        req.Headers.TryAddWithoutValidation("User-Agent",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36");
         req.Headers.TryAddWithoutValidation("Referer", "https://www.trae.cn/");
         req.Headers.TryAddWithoutValidation("Origin", "https://www.trae.cn");
+        req.Headers.TryAddWithoutValidation("Sec-Fetch-Dest", "empty");
+        req.Headers.TryAddWithoutValidation("Sec-Fetch-Mode", "cors");
+        req.Headers.TryAddWithoutValidation("Sec-Fetch-Site", "same-site");
         req.Content = new StringContent(body, Encoding.UTF8, "application/json");
         return req;
     }
