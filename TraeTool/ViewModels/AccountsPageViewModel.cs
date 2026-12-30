@@ -1,4 +1,6 @@
 using System.Collections.ObjectModel;
+using System.IO;
+using System.Text;
 using System.Windows;
 using Application = System.Windows.Application;
 using CommunityToolkit.Mvvm.ComponentModel;
@@ -7,6 +9,7 @@ using TraeTool.Models;
 using TraeTool.Services;
 using TraeTool.Services.Switch;
 using TraeTool.Views;
+using WpfSaveFileDialog = Microsoft.Win32.SaveFileDialog;
 
 namespace TraeTool.ViewModels;
 
@@ -350,6 +353,77 @@ public partial class AccountsPageViewModel : ObservableObject
         {
             AppLog.Error("accounts", "删除账号异常: " + ex);
             StatusMessage = "删除失败：" + ex.Message;
+        }
+    }
+
+    /// <summary>批量导出选中账号的非敏感元数据（不含凭据）。</summary>
+    [RelayCommand]
+    private void ExportSelected()
+    {
+        var selected = Rows.Where(r => r.Selected).ToList();
+        if (selected.Count == 0)
+        {
+            StatusMessage = "请先勾选要导出的账号";
+            return;
+        }
+
+        var dlg = new WpfSaveFileDialog
+        {
+            Filter = "账号清单 (*.json)|*.json",
+            FileName = "accounts.json",
+        };
+        if (dlg.ShowDialog() != true) return;
+
+        try
+        {
+            File.WriteAllText(dlg.FileName, AccountExport.Build(selected.Select(r => r.Account)), Encoding.UTF8);
+            StatusMessage = $"已导出 {selected.Count} 个账号（不含凭据）";
+            AppLog.Info("accounts", $"批量导出 {selected.Count} 个账号");
+        }
+        catch (Exception ex)
+        {
+            StatusMessage = "导出失败：" + ex.Message;
+            AppLog.Error("accounts", "批量导出异常: " + ex.Message);
+        }
+    }
+
+    /// <summary>批量删除勾选的账号（移除配置 + 清除本机登录态；历史保留）。</summary>
+    [RelayCommand]
+    private void DeleteSelected()
+    {
+        var selected = Rows.Where(r => r.Selected).ToList();
+        if (selected.Count == 0)
+        {
+            StatusMessage = "请先勾选要删除的账号";
+            return;
+        }
+
+        var confirm = DialogWindow.Show(
+            "批量删除账号",
+            $"确定删除选中的 {selected.Count} 个账号？\n签到历史记录会保留，登录态将被清除。",
+            DialogKind.Danger,
+            small: "删除后这些账号的浏览器登录态会被清除——想再签到需重新「登录」一次。",
+            primary: "删除", secondary: "取消", dangerPrimary: true);
+        if (!confirm) return;
+
+        try
+        {
+            var ids = selected.Select(r => r.Id).ToHashSet(StringComparer.Ordinal);
+            lock (ConfigStore.SyncRoot)
+                AppServices.Config.Accounts.RemoveAll(a => ids.Contains(a.Id));
+            if (AppServices.Config.ActiveAccountId != null &&
+                ids.Contains(AppServices.Config.ActiveAccountId))
+                AppServices.Config.ActiveAccountId = AppServices.Config.Accounts.FirstOrDefault()?.Id;
+            foreach (var id in ids) Paths.TryDeleteProfile(id);
+            AppServices.SaveConfig();
+            StatusMessage = $"已删除 {ids.Count} 个账号";
+            AppLog.Info("accounts", $"批量删除 {ids.Count} 个账号");
+            AppServices.RaiseAccountsChanged();
+        }
+        catch (Exception ex)
+        {
+            StatusMessage = "批量删除失败：" + ex.Message;
+            AppLog.Error("accounts", "批量删除异常: " + ex.Message);
         }
     }
 

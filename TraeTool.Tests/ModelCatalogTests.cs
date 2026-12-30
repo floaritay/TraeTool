@@ -375,4 +375,45 @@ public class ModelCatalogTests
                 Content = new StringContent(ObservedConfig, Encoding.UTF8, "application/json"),
             });
     }
+
+    /// <summary>按 Authorization 里的 token 判定：token=good 返回成功，其余 401；记录尝试顺序。</summary>
+    private sealed class AuthAwareHandler(List<string> seen) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            var auth = request.Headers.TryGetValues("Authorization", out var v) ? string.Join(" ", v) : "";
+            var token = auth.Split(' ').LastOrDefault() ?? "";
+            seen.Add(token);
+            if (token == "good")
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(ObservedConfig, Encoding.UTF8, "application/json"),
+                });
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.Unauthorized)
+            {
+                Content = new StringContent("unauthorized"),
+            });
+        }
+    }
+
+    [Fact]
+    public async Task Sync_falls_through_accounts_until_one_succeeds()
+    {
+        var cfg = new TraeTool.Models.AppSettings
+        {
+            Accounts = new List<TraeTool.Models.Account>
+            {
+                new() { Id = "a1", Enabled = true, Token = "bad", DeviceId = "d1" },
+                new() { Id = "a2", Enabled = true, Token = "good", DeviceId = "d2" },
+                new() { Id = "a3", Enabled = true, Token = "never", DeviceId = "d3" },
+            },
+        };
+        var seen = new List<string>();
+        var entries = await ModelCatalog.FetchOfficialEntriesSequentialAsync(
+            cfg, new HttpClient(new AuthAwareHandler(seen)), CancellationToken.None);
+
+        Assert.NotNull(entries);
+        Assert.NotEmpty(entries!);
+        Assert.Equal(new[] { "bad", "good" }, seen);   // 试到第二个成功即止，不试第三个
+    }
 }

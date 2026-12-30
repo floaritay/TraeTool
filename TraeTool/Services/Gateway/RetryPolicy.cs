@@ -54,6 +54,12 @@ public static class RetryPolicy
     /// <summary>请求准入拒绝码（HTTP 403 携带，<c>4011</c>；<c>U002</c> 为文本标记）。</summary>
     private static readonly string[] AdmissionCodes = ["4011"];
 
+    /// <summary>瞬态业务码（<c>4054</c>）：短冷却换号，不判死也不长冷却。</summary>
+    private static readonly string[] TransientCodes = ["4054"];
+
+    /// <summary>瞬态限流冷却时长。</summary>
+    public static readonly TimeSpan TransientCooldown = TimeSpan.FromSeconds(60);
+
     /// <summary>
     /// 决策：<paramref name="sameAccountTries"/> 是本账号已经重试过几次（0 = 还没重试），
     /// <paramref name="retryAfter"/> 是上游 429 带回来的 Retry-After。
@@ -69,6 +75,10 @@ public static class RetryPolicy
                               HasAnyCode(text, AdmissionCodes) ||
                               Mentions(text, "U002", "access_rejected")))
             return RetryDecision.Stop();
+
+        // 4054：上游瞬态限制，短冷却换号（不 Stop、不长冷却）
+        if (HasAnyCode(text, TransientCodes))
+            return RetryDecision.Switch(TransientCooldown);
 
         // 凭据被拒：换号并长冷却（调用方另行作废校验缓存）
         if (error.Type == "auth_error" || status is 401 or 403)

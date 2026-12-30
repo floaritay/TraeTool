@@ -57,6 +57,19 @@ public static partial class ModelCatalog
         }
     }
 
+    /// <summary>逐账号顺延拉取：按配置内启用且持 token 的账号依次尝试，首个成功即返回。</summary>
+    public static async Task<IReadOnlyList<ModelEntry>?> FetchOfficialEntriesSequentialAsync(
+        AppSettings cfg, HttpClient? http, CancellationToken ct)
+    {
+        foreach (var account in cfg.Accounts)
+        {
+            if (!account.Enabled || string.IsNullOrEmpty(account.Token)) continue;
+            var entries = await FetchOfficialEntriesAsync(cfg, account, http, ct);
+            if (entries is { Count: > 0 }) return entries;
+        }
+        return null;
+    }
+
     /// <summary>只取模型 id（/v1/models 与既有测试用）。</summary>
     public static IReadOnlyList<string> ParseModelIds(string json)
         => ParseEntries(json).Select(e => e.Id).ToList();

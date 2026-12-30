@@ -107,8 +107,8 @@ public sealed partial class LocalGateway
             return;
         }
 
-        var (ok, err, st) = await CompleteBufferedAsync(parsed, ct);
-        if (ok == null) WriteRaw(ctx, st, ChatProtocol.RenderError(err!));
+        var (ok, err, st, retryAfter) = await CompleteBufferedAsync(parsed, ct);
+        if (ok == null) WriteRaw(ctx, st, ChatProtocol.RenderError(err!), st == 429 ? retryAfter : null);
         else WriteRaw(ctx, 200, ChatProtocol.RenderCompletion(ok, id, unix));
     }
 
@@ -130,8 +130,8 @@ public sealed partial class LocalGateway
             return;
         }
 
-        var (ok, err, st) = await CompleteBufferedAsync(parsed, ct);
-        if (ok == null) WriteRaw(ctx, st, AnthropicProtocol.RenderError(err!));
+        var (ok, err, st, retryAfter) = await CompleteBufferedAsync(parsed, ct);
+        if (ok == null) WriteRaw(ctx, st, AnthropicProtocol.RenderError(err!), st == 429 ? retryAfter : null);
         else WriteRaw(ctx, 200, AnthropicProtocol.RenderResponse(ok, id, parsed.Model));
     }
 
@@ -154,8 +154,8 @@ public sealed partial class LocalGateway
             return;
         }
 
-        var (ok, err, st) = await CompleteBufferedAsync(parsed, ct);
-        if (ok == null) WriteRaw(ctx, st, ResponsesProtocol.RenderError(err!));
+        var (ok, err, st, retryAfter) = await CompleteBufferedAsync(parsed, ct);
+        if (ok == null) WriteRaw(ctx, st, ResponsesProtocol.RenderError(err!), st == 429 ? retryAfter : null);
         else WriteRaw(ctx, 200, ResponsesProtocol.RenderResponse(ok, id, unix));
     }
 

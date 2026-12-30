@@ -23,6 +23,10 @@ public partial class AccountRowViewModel : ObservableObject
     [ObservableProperty]
     private string _displayName;
 
+    /// <summary>该行是否被勾选（批量导出/批量删除多选）。</summary>
+    [ObservableProperty]
+    private bool _selected;
+
     [ObservableProperty]
     private bool _isCurrent;
 

@@ -204,7 +204,8 @@ public class LocalGatewayStreamTests
         Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
         Assert.Contains("断在这里", body);
         Assert.Contains("[DONE]", body);
-        Assert.Contains("\"finish_reason\":\"stop\"", body);
+        // 截断语义：未正常收尾按 length（不再写 stop）
+        Assert.Contains("\"finish_reason\":\"length\"", body);
         Assert.Equal(new[] { "a1" }, fx.Upstream.Seen);
     }
 
@@ -369,5 +370,51 @@ public class LocalGatewayStreamTests
         Assert.Equal(HttpStatusCode.BadRequest, resp.StatusCode);
         Assert.StartsWith("application/json", resp.Content.Headers.ContentType?.MediaType);
         Assert.Contains("invalid_request_error", body);
+    }
+
+    [Fact]
+    public void Anthropic_stream_truncation_maps_to_max_tokens()
+    {
+        var fx = new Fixture(c => c.Accounts.Add(Acc("a1")));
+        fx.Upstream.Script = (_, _) => [(TimeSpan.Zero, new UpstreamDelta(Content: "片段"))]; // 无终止帧
+
+        using var _ = fx;
+        using var req = fx.Post("v1/messages", MessagesBody);
+        using var resp = fx.Client.SendAsync(req).GetAwaiter().GetResult();
+        var body = ReadAll(resp);
+
+        Assert.Contains("\"stop_reason\":\"max_tokens\"", body);
+    }
+
+    [Fact]
+    public void Responses_stream_truncation_maps_to_incomplete()
+    {
+        var fx = new Fixture(c => c.Accounts.Add(Acc("a1")));
+        fx.Upstream.Script = (_, _) => [(TimeSpan.Zero, new UpstreamDelta(Content: "片段"))]; // 无终止帧
+
+        using var _ = fx;
+        using var req = fx.Post("v1/responses", ResponsesBody);
+        using var resp = fx.Client.SendAsync(req).GetAwaiter().GetResult();
+        var body = ReadAll(resp);
+
+        Assert.Contains("\"status\":\"incomplete\"", body);
+        Assert.Contains("response.incomplete", body);
+        Assert.DoesNotContain("response.completed", body);
+    }
+
+    [Fact]
+    public void Rate_limited_buffered_response_carries_retry_after_header()
+    {
+        var fx = new Fixture(c => c.Accounts.Add(Acc("a1")));
+        fx.Upstream.Script = (_, _) => [(TimeSpan.Zero, UpstreamDelta.Terminal(UpstreamOutcome.Failed(
+            new ChatUpstreamError("上游限流", "rate_limit_error", 429),
+            retryAfter: TimeSpan.FromMilliseconds(10))))];
+
+        using var _ = fx;
+        using var req = fx.Post("v1/chat/completions", ChatBody(stream: false));
+        using var resp = fx.Client.SendAsync(req).GetAwaiter().GetResult();
+
+        Assert.Equal(HttpStatusCode.TooManyRequests, resp.StatusCode);
+        Assert.NotNull(resp.Headers.RetryAfter);
     }
 }

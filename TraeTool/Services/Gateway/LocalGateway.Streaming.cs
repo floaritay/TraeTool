@@ -26,6 +26,7 @@ public sealed partial class LocalGateway
         ChatUpstreamError? last = null;
         var tries = 0;
         var guard = 0;
+        TimeSpan? lastRetryAfter = null;
 
         while (guard++ < candidateCount + MaxSameAccountTries + 1)
         {
@@ -35,6 +36,12 @@ public sealed partial class LocalGateway
                 if (account == null) break;
                 tries = 0;
                 last = null;   // 同 CompleteBufferedAsync：取到新账号时才清 last
+            }
+            if (ModelCooldown.IsCooling(account.Id, parsed.Model, DateTimeOffset.Now))
+            {
+                AppLog.Info("pool", $"账号 {account.DisplayName(0)} 在模型 {parsed.Model} 上冷却中，跳过");
+                account = null;
+                continue;
             }
 
             var beforeToken = account.Token;
@@ -85,8 +92,9 @@ public sealed partial class LocalGateway
             if (first == null)
             {
                 last ??= new ChatUpstreamError("上游返回没有可用文本", "upstream_error", 502);
+                lastRetryAfter = failure?.RetryAfter ?? lastRetryAfter;
                 var decision = RetryPolicy.Decide(last, tries, failure?.RetryAfter);
-                ClassifyFailover(account, last, now, decision.Cooldown);
+                ClassifyFailover(account, last, now, decision.Cooldown, parsed.Model);
                 await enumerator.DisposeAsync();
 
                 if (decision.Action == RetryAction.Fatal)
@@ -127,15 +135,16 @@ public sealed partial class LocalGateway
                         // 否则后续请求会继续挑到同一个坏号
                         if (outcome.Error is { } midError)
                             ClassifyFailover(account, midError, DateTime.Now,
-                                RetryPolicy.Decide(midError, tries, outcome.RetryAfter).Cooldown);
+                                RetryPolicy.Decide(midError, tries, outcome.RetryAfter).Cooldown, parsed.Model);
                         profile.Stop(writer, outcome);
                         return;
                     }
                     if (profile.Emits(delta)) profile.Delta(writer, delta);
                     streamCts.CancelAfter(StreamIdleTimeout);   // 有数据即顺延
                 }
-                // 上游没给终止帧就断了：补一个收尾，避免客户端一直挂着
-                profile.Stop(writer, UpstreamOutcome.Done("stop", truncated: true));
+                // 上游没给终止帧就断了：补一个截断收尾，避免客户端一直挂着。
+                // 截断语义按协议输出 length/max_tokens/incomplete（不是 stop）。
+                profile.Stop(writer, UpstreamOutcome.Done("length", truncated: true));
             }
             catch (Exception ex) when (IsDisconnect(ex))
             {
@@ -167,7 +176,7 @@ public sealed partial class LocalGateway
         }
 
         var final = last ?? PoolEmpty();
-        WriteRaw(ctx, StatusFor(final), profile.ErrorBody(final));
+        WriteRaw(ctx, StatusFor(final), profile.ErrorBody(final), StatusFor(final) == 429 ? lastRetryAfter : null);
     }
 
     /// <summary>写失败是否属于「客户端已经断开」。</summary>
@@ -283,7 +292,11 @@ public sealed partial class LocalGateway
                 return;
             }
             if (_itemStarted) writer.Write(ResponsesProtocol.RenderOutputItemDone(requestId, _text.ToString()));
-            writer.Write(ResponsesProtocol.RenderCompleted(requestId, model, unixSeconds, _text.ToString(), outcome));
+            // 截断（上游未正常收尾 / 命中长度上限）写 incomplete，而不是 completed
+            if (outcome.Truncated || string.Equals(outcome.FinishReason, "length", StringComparison.OrdinalIgnoreCase))
+                writer.Write(ResponsesProtocol.RenderIncomplete(requestId, model, unixSeconds, _text.ToString(), outcome));
+            else
+                writer.Write(ResponsesProtocol.RenderCompleted(requestId, model, unixSeconds, _text.ToString(), outcome));
         }
 
         public override string ErrorBody(ChatUpstreamError error) => ResponsesProtocol.RenderError(error);

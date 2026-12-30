@@ -341,11 +341,17 @@ public sealed partial class LocalGateway
 
     /// <summary>写 JSON 字符串（协议层已序列化，不再二次编码）。</summary>
     private static void WriteRaw(HttpListenerContext ctx, int status, string json)
+        => WriteRaw(ctx, status, json, null);
+
+    /// <summary>写 JSON 字符串，并可附带 Retry-After 头（429 限流回给客户端）。</summary>
+    private static void WriteRaw(HttpListenerContext ctx, int status, string json, TimeSpan? retryAfter)
     {
         try
         {
             var res = ctx.Response;
             res.StatusCode = status;
+            if (retryAfter is { } ra)
+                res.Headers["Retry-After"] = Math.Max(1, (int)Math.Ceiling(ra.TotalSeconds)).ToString();
             res.ContentType = "application/json; charset=utf-8";
             ApplyCors(ctx);
             var bytes = Encoding.UTF8.GetBytes(json);

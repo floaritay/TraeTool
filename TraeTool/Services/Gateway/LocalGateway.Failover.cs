@@ -15,13 +15,22 @@ public sealed partial class LocalGateway
     private static readonly TimeSpan MaxSameAccountBackoff = TimeSpan.FromSeconds(10);
 
     /// <summary>
-    /// 失败处置：凭据被拒要作废校验缓存，并按决策给的时长冷却该账号；
-    /// 其余只在本次请求内换号（cooldown 为 null）。
+    /// 失败处置：凭据被拒要作废校验缓存；429 记到「账号×模型」维度（不整号冷却）；
+    /// 其余按决策给的时长冷却该账号（cooldown 为 null 表示只在本次请求内换号）。
     /// </summary>
-    private void ClassifyFailover(Account account, ChatUpstreamError error, DateTime now, TimeSpan? cooldown)
+    private void ClassifyFailover(Account account, ChatUpstreamError error, DateTime now, TimeSpan? cooldown,
+        string? model = null)
     {
         if (error.Type == "auth_error") TokenRenewer.Invalidate(account.Id);
-        _pool.MarkFail(account, now, cooldown);
+        if (error.Status == 429 && cooldown is { } cd)
+        {
+            ModelCooldown.Set(account.Id, model ?? "", new DateTimeOffset(now) + cd);
+            _pool.MarkFail(account, now, null);   // 429 只冷却该账号×该模型，不整号冷却
+        }
+        else
+        {
+            _pool.MarkFail(account, now, cooldown);
+        }
         AppLog.Info("pool", $"上游失败 {account.DisplayName(0)}：{error.Type} HTTP {error.Status} {error.Message}");
     }
 
@@ -35,7 +44,7 @@ public sealed partial class LocalGateway
     /// 非流式转发：按池轮询取号，把整段回答拼好再交给调用方渲染。
     /// 同号重试由 <see cref="RetryPolicy"/> 决定，退避累计不超过 <see cref="MaxSameAccountBackoff"/>。
     /// </summary>
-    private async Task<(ChatCompletion? Ok, ChatUpstreamError? Error, int Status)>
+    private async Task<(ChatCompletion? Ok, ChatUpstreamError? Error, int Status, TimeSpan? RetryAfter)>
         CompleteBufferedAsync(ChatRequest parsed, CancellationToken ct)
     {
         var cfg = _config();
@@ -44,6 +53,7 @@ public sealed partial class LocalGateway
         var budget = MaxSameAccountBackoff;
         Account? account = null;
         ChatUpstreamError? last = null;
+        TimeSpan? lastRetryAfter = null;
         var tries = 0;
         var guard = 0;
 
@@ -57,6 +67,12 @@ public sealed partial class LocalGateway
                 // 取到新账号时才清 last：换号后仍失败才用新错误，
                 // 池子被取空时保留最后一个错误（否则会把 502 说成 503）
                 last = null;
+            }
+            if (ModelCooldown.IsCooling(account.Id, parsed.Model, DateTimeOffset.Now))
+            {
+                AppLog.Info("pool", $"账号 {account.DisplayName(0)} 在模型 {parsed.Model} 上冷却中，跳过");
+                account = null;
+                continue;
             }
 
             // 转发前先续期：过期 JWT 会被上游以 401/code 1001 拒绝
@@ -91,14 +107,15 @@ public sealed partial class LocalGateway
             if (res.Ok)
             {
                 _pool.MarkSuccess(account);
-                return (res.Completion!, null, 200);
+                return (res.Completion!, null, 200, null);
             }
 
             last = res.Error!;
+            lastRetryAfter = res.RetryAfter;
             var decision = RetryPolicy.Decide(last, tries, res.RetryAfter);
-            ClassifyFailover(account, last, now, decision.Cooldown);
+            ClassifyFailover(account, last, now, decision.Cooldown, parsed.Model);
 
-            if (decision.Action == RetryAction.Fatal) return (null, last, StatusFor(last));
+            if (decision.Action == RetryAction.Fatal) return (null, last, StatusFor(last), lastRetryAfter);
             if (decision.Action == RetryAction.RetrySame && decision.Delay > TimeSpan.Zero &&
                 decision.Delay <= budget)
             {
@@ -110,8 +127,8 @@ public sealed partial class LocalGateway
             account = null;
         }
 
-        if (last == null) return (null, PoolEmpty(), 503);
-        return (null, last, StatusFor(last));
+        if (last == null) return (null, PoolEmpty(), 503, null);
+        return (null, last, StatusFor(last), lastRetryAfter);
     }
 
     /// <summary>池内无可用账号时的统一错误。</summary>

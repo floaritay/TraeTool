@@ -212,6 +212,17 @@ public static class ResponsesProtocol
                 Usage(outcome.PromptTokens, outcome.CompletionTokens)),
         });
 
+    /// <summary>流被截断（未正常收尾）：以 response.incomplete 收尾，status=incomplete。</summary>
+    public static string RenderIncomplete(string requestId, string model, long unixSeconds, string text,
+        UpstreamOutcome outcome)
+        => Event("response.incomplete", new
+        {
+            type = "response.incomplete",
+            response = Skeleton(requestId, model, unixSeconds, "incomplete", Output(requestId, text),
+                Usage(outcome.PromptTokens, outcome.CompletionTokens),
+                incompleteDetails: new { reason = "max_output_tokens" }),
+        });
+
     /// <summary>已开流之后的失败：以 response.failed 收尾（output 为空）。</summary>
     public static string RenderFailed(string requestId, string model, long unixSeconds, ChatUpstreamError error)
         => Event("response.failed", new
