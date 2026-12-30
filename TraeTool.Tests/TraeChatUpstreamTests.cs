@@ -1,3 +1,4 @@
+using System.Net;
 using System.Net.Http;
 using System.Text;
 using TraeTool.Models;
@@ -10,6 +11,12 @@ namespace TraeTool.Tests;
 /// <summary>上游适配器的纯逻辑部分：SSE/JSON 响应解析与请求头写入。</summary>
 public class TraeChatUpstreamTests
 {
+    private sealed class FakeHandler(Func<HttpRequestMessage, Task<HttpResponseMessage>> send) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+            => send(request);
+    }
+
     /// <summary>按客户端实际返回帧格式构造的 SSE（event: meta / event: output / [DONE]）。</summary>
     private static string RealSse(params string[] outputs)
     {
@@ -136,7 +143,7 @@ public class TraeChatUpstreamTests
     public void BuildBody_emits_openai_shaped_json()
     {
         var req = new ChatRequest("m", new[] { new ChatMessage("user", "hi") }, false, 0.5, 128);
-        var json = TraeChatUpstream.BuildBody(req, "uid-1", "1000000000000001");
+        var json = TraeChatUpstream.BuildLegacyBody(req, "uid-1", "1000000000000001");
 
         Assert.Contains(Q("model") + ":" + Q("m"), json);
         Assert.Contains(Q("role") + ":" + Q("user"), json);
@@ -148,7 +155,7 @@ public class TraeChatUpstreamTests
     [Fact]
     public void BuildBody_carries_required_upstream_fields()
     {
-        var json = TraeChatUpstream.BuildBody(
+        var json = TraeChatUpstream.BuildLegacyBody(
             new ChatRequest("DeepSeek-V4-Flash", new[] { new ChatMessage("user", "hi") }, false, null, null),
             "uid-1", "1000000000000001");
 
@@ -166,7 +173,7 @@ public class TraeChatUpstreamTests
     [Fact]
     public void BuildBody_maps_solo_agent_models_to_their_view()
     {
-        var json = TraeChatUpstream.BuildBody(
+        var json = TraeChatUpstream.BuildLegacyBody(
             new ChatRequest("deepseek-v4.1-flash", new[] { new ChatMessage("user", "hi") }, false, null, null),
             null, null);
 
@@ -178,7 +185,7 @@ public class TraeChatUpstreamTests
     [Fact]
     public void BuildBody_unknown_model_follows_dev_naming_rule()
     {
-        var json = TraeChatUpstream.BuildBody(
+        var json = TraeChatUpstream.BuildLegacyBody(
             new ChatRequest("brand-new-model", new[] { new ChatMessage("user", "hi") }, false, null, null),
             null, null);
 
@@ -219,5 +226,229 @@ data:{""finish_reason"":""stop""}
 
         Assert.False(res.Ok);
         Assert.Contains("完成但没有文本", res.Error!.Message);
+    }
+
+    // ---------- cloud_agent（create_agent_task）请求体 ----------
+
+    [Fact]
+    public void BuildBody_cloud_agent_carries_protocol_and_user_input()
+    {
+        var json = TraeChatUpstream.BuildBody(
+            new ChatRequest("deepseek-v4.1-flash", new[] { new ChatMessage("user", "hi") }, false, null, null),
+            "uid-1", "1000000000000001");
+
+        Assert.Contains(Q("agent_version") + ":" + Q("v3"), json);
+        Assert.Contains(Q("ide_version") + ":" + Q("3.4.42"), json);
+        Assert.Contains(Q("config_source") + ":1", json);
+        Assert.Contains(Q("user_input") + ":{", json);
+        Assert.Contains(Q("text_content") + ":" + Q("hi"), json);
+        Assert.Contains(Q("available_tool_list") + ":[", json);
+        Assert.Contains(Q("render_context") + ":{", json);
+        Assert.Contains(Q("conversation_id"), json);
+    }
+
+    [Fact]
+    public void BuildBody_maps_tools_into_mcp_roster()
+    {
+        var tools = """[{"type":"function","function":{"name":"get_weather","description":"d","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}}]""";
+        var req = new ChatRequest("m", new[] { new ChatMessage("user", "hi") }, false, null, null, tools, "\"auto\"");
+        var json = TraeChatUpstream.BuildBody(req, "uid", "dev");
+
+        Assert.Contains(Q("mcp_tool_list") + ":[{", json);
+        Assert.Contains(Q("name") + ":" + Q("get_weather"), json);
+        Assert.Contains(Q("full_label") + ":" + Q("mcp__local__get_weather"), json);
+        Assert.Contains(Q("available_tool_list") + ":[" + Q("mcp__local__get_weather"), json);
+        Assert.Contains("__trae_client_tool_slot_", json);
+    }
+
+    [Fact]
+    public void BuildBody_tool_choice_none_drops_tool_definitions()
+    {
+        var tools = """[{"type":"function","function":{"name":"get_weather","parameters":{}}},{"type":"function","function":{"name":"get_time","parameters":{}}}]""";
+        var req = new ChatRequest("m", new[] { new ChatMessage("user", "hi") }, false, null, null, tools, "\"none\"");
+        var json = TraeChatUpstream.BuildBody(req, "uid", "dev");
+
+        Assert.DoesNotContain("mcp__local__get_weather", json);
+        Assert.DoesNotContain("mcp__local__get_time", json);
+        Assert.Contains("__trae_client_tool_slot_0", json);
+    }
+
+    [Fact]
+    public void BuildBody_content_null_produces_no_null_text()
+    {
+        var json = TraeChatUpstream.BuildBody(
+            new ChatRequest("m", new[] { new ChatMessage("user", "") }, false, null, null),
+            "uid", "dev");
+
+        Assert.DoesNotContain(Q("text_content") + ":null", json);
+        Assert.Contains(Q("text_content") + ":" + Q(""), json);
+    }
+
+    [Fact]
+    public void BuildLegacyBody_content_null_produces_empty_text_segment()
+    {
+        var json = TraeChatUpstream.BuildLegacyBody(
+            new ChatRequest("m", new[] { new ChatMessage("user", "") }, false, null, null),
+            "uid", "dev");
+
+        Assert.Contains(Q("content") + ":[{" + Q("type") + ":" + Q("text") + "," + Q("text") + ":" + Q("") + "}]", json);
+    }
+
+    // ---------- 准入头 / 加密头 ----------
+
+    [Fact]
+    public void Observed_headers_include_admission_headers()
+    {
+        var msg = new HttpRequestMessage(HttpMethod.Post, "https://example.invalid/x");
+        var account = new Account { Token = "jwt-token", AccountUid = "uid-9", DeviceId = "1000000000000009" };
+
+        TraeChatUpstream.ApplyObservedHeaders(msg, account);
+
+        Assert.True(msg.Headers.TryGetValues("x-uid", out var uid));
+        Assert.Equal("uid-9", uid!.First());
+        Assert.True(msg.Headers.TryGetValues("x-machine-id", out _));
+        Assert.True(msg.Headers.TryGetValues("x-harness", out var harness));
+        Assert.Equal("1", harness!.First());
+        Assert.True(msg.Headers.TryGetValues("x-bridge-transport", out _));
+        Assert.True(msg.Headers.TryGetValues("x-agent-host-type", out _));
+        Assert.True(msg.Headers.TryGetValues("x-tt-trace-id", out _));
+        Assert.True(msg.Headers.TryGetValues("x-helios", out var helios));
+        Assert.StartsWith("1:", helios!.First());
+        Assert.True(msg.Headers.TryGetValues("x-medusa", out var medusa));
+        Assert.StartsWith("m", medusa!.First());
+        Assert.False(msg.Headers.TryGetValues("X-Request-Pin", out _));
+    }
+
+    [Fact]
+    public void Encryption_headers_add_pin_and_timestamps()
+    {
+        var key = Convert.FromHexString(TraeAgentCrypto.ReferenceBaseKeyHex);
+        var enc = TraeAgentCrypto.Encrypt(key, Encoding.UTF8.GetBytes("{}"),
+            new byte[8], new byte[12], 1_700_000_000_000);
+        var msg = new HttpRequestMessage(HttpMethod.Post, "https://example.invalid/x");
+
+        TraeChatUpstream.ApplyEncryptionHeaders(msg, enc);
+
+        Assert.True(msg.Headers.TryGetValues("X-Request-Pin", out var pin));
+        Assert.Equal(16, pin!.First().Length);
+        Assert.True(msg.Headers.TryGetValues("X-Requested-At", out var at));
+        Assert.Equal("1700000000", at!.First());
+        Assert.True(msg.Headers.TryGetValues("X-Requested-At-Ms", out var atMs));
+        Assert.Equal("1700000000000", atMs!.First());
+    }
+
+    [Fact]
+    public async Task Plaintext_rejected_by_encryption_layer_retries_encrypted()
+    {
+        var seen = new List<bool>();
+        var handler = new FakeHandler(request =>
+        {
+            seen.Add(request.Headers.Contains("X-Request-Pin"));
+            if (seen.Count == 1)
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.Forbidden)
+                {
+                    Content = new StringContent("crypto decrypt failed"),
+                });
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(RealSse("ok"), Encoding.UTF8, "text/event-stream"),
+            });
+        });
+
+        var prevKey = TraeChatUpstream.ManualBaseKey;
+        TraeAgentMode.Reset();
+        TraeChatUpstream.ManualBaseKey = TraeAgentCrypto.ReferenceBaseKeyHex;
+        try
+        {
+            var upstream = new TraeChatUpstream(new HttpClient(handler));
+            var account = new Account { Token = "t", DeviceId = "dev", AccountUid = "u" };
+            var req = new ChatRequest("m", new[] { new ChatMessage("user", "hi") }, true, null, null);
+
+            var text = new StringBuilder();
+            await foreach (var d in upstream.StreamAsync(account, req, CancellationToken.None))
+                if (d.Content is { Length: > 0 } c) text.Append(c);
+
+            Assert.Equal("ok", text.ToString());
+            Assert.False(seen[0]);                 // 首次明文：不带 X-Request-Pin
+            Assert.True(seen[1]);                  // 重试加密：带 X-Request-Pin
+            Assert.True(TraeAgentMode.EncryptionRequired);
+        }
+        finally
+        {
+            TraeChatUpstream.ManualBaseKey = prevKey;
+            TraeAgentMode.Reset();
+        }
+    }
+
+    [Fact]
+    public async Task Encrypted_mode_first_request_carries_pin()
+    {
+        var seen = new List<bool>();
+        var handler = new FakeHandler(_ =>
+        {
+            seen.Add(_.Headers.Contains("X-Request-Pin"));
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(RealSse("ok"), Encoding.UTF8, "text/event-stream"),
+            });
+        });
+
+        var prevKey = TraeChatUpstream.ManualBaseKey;
+        TraeAgentMode.SetEncryptionRequired(true);
+        TraeChatUpstream.ManualBaseKey = TraeAgentCrypto.ReferenceBaseKeyHex;
+        try
+        {
+            var upstream = new TraeChatUpstream(new HttpClient(handler));
+            var account = new Account { Token = "t", DeviceId = "dev", AccountUid = "u" };
+            var req = new ChatRequest("m", new[] { new ChatMessage("user", "hi") }, true, null, null);
+
+            await foreach (var _ in upstream.StreamAsync(account, req, CancellationToken.None)) { }
+
+            Assert.True(seen[0]);                  // 已置加密标志：首次即带 pin
+        }
+        finally
+        {
+            TraeChatUpstream.ManualBaseKey = prevKey;
+            TraeAgentMode.Reset();
+        }
+    }
+
+    [Fact]
+    public async Task Legacy_endpoint_flag_uses_old_path_and_body()
+    {
+        Uri? seenUri = null;
+        string? seenBody = null;
+        var handler = new FakeHandler(request =>
+        {
+            seenUri = request.RequestUri;
+            seenBody = request.Content?.ReadAsStringAsync().GetAwaiter().GetResult();
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(RealSse("ok"), Encoding.UTF8, "text/event-stream"),
+            });
+        });
+
+        var prev = TraeChatUpstream.UseLegacyEndpoint;
+        TraeChatUpstream.UseLegacyEndpoint = true;
+        TraeChatUpstream.ManualBaseKey = TraeAgentCrypto.ReferenceBaseKeyHex;
+        TraeAgentMode.Reset();
+        try
+        {
+            var upstream = new TraeChatUpstream(new HttpClient(handler));
+            var account = new Account { Token = "t", DeviceId = "dev", AccountUid = "u" };
+            var req = new ChatRequest("m", new[] { new ChatMessage("user", "hi") }, true, null, null);
+
+            await foreach (var _ in upstream.StreamAsync(account, req, CancellationToken.None)) { }
+
+            Assert.Contains("/api/agent/v3/llm_utils_chat", seenUri!.AbsolutePath);
+            Assert.Contains("\"mode\":\"FunctionCall\"", seenBody);
+            Assert.DoesNotContain("\"agent_version\"", seenBody);
+        }
+        finally
+        {
+            TraeChatUpstream.UseLegacyEndpoint = prev;
+            TraeChatUpstream.ManualBaseKey = null;
+            TraeAgentMode.Reset();
+        }
     }
 }

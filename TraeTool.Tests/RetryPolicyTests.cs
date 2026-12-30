@@ -25,6 +25,26 @@ public class RetryPolicyTests
         => AssertSwitch(RetryPolicy.Decide(Err(403)), AccountPool.AuthCooldown);
 
     [Fact]
+    public void Admission_rejected_403_is_fatal_without_cooldown()
+    {
+        var d = RetryPolicy.Decide(Err(403, "403 Forbidden: access_rejected [U002]", "access_rejected"));
+        Assert.Equal(RetryAction.Fatal, d.Action);
+        Assert.Null(d.Cooldown);
+    }
+
+    [Fact]
+    public void Forbidden_with_4011_code_is_fatal_without_cooldown()
+    {
+        var d = RetryPolicy.Decide(Err(403, """{"code":4011,"message":"access rejected"}"""));
+        Assert.Equal(RetryAction.Fatal, d.Action);
+        Assert.Null(d.Cooldown);
+    }
+
+    [Fact]
+    public void Code_40110_is_not_treated_as_admission()
+        => AssertSwitch(RetryPolicy.Decide(Err(403, "code 40110")), AccountPool.AuthCooldown);
+
+    [Fact]
     public void Empty_completion_switches_without_cooldown()
         => AssertSwitch(RetryPolicy.Decide(Err(502, "上游已返回完成但没有文本内容", "empty_completion")), null);
 

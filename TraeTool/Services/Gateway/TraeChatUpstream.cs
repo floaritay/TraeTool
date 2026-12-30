@@ -26,8 +26,18 @@ public sealed partial class TraeChatUpstream(HttpClient? http = null) : IChatUps
     /// <summary>API 域名（客户端启动配置下发；观测到的另一个域名为 api5-normal.mchost.guru）。</summary>
     public static string BaseUrl = "https://trae-api-cn.mchost.guru";
 
-    /// <summary>对话端点路径（未在本机流量中直接观测到，调用失败时按日志核对）。</summary>
-    public static string ChatPath = "/api/agent/v3/llm_utils_chat";
+    /// <summary>cloud_agent 对话端点路径。</summary>
+    public static string ChatPath = TraeAgentCrypto.AgentTaskPath;
+
+    /// <summary>旧对话端点路径（可配置回退，默认不启用）。</summary>
+    public static string LegacyChatPath = TraeAgentCrypto.LegacyChatPath;
+
+    /// <summary>回退旧端点开关（默认关闭；环境变量 TRAE_LEGACY_CHAT_ENDPOINT=1 打开）。</summary>
+    public static bool UseLegacyEndpoint =
+        Environment.GetEnvironmentVariable("TRAE_LEGACY_CHAT_ENDPOINT") is "1" or "true" or "TRUE";
+
+    /// <summary>手动配置的 BASE_KEY（64 hex）；为空时按环境变量/落盘槽解析。</summary>
+    public static string? ManualBaseKey;
 
     /// <summary>Referer 用的基路径（指向模型配置端点，与客户端实际请求一致）。</summary>
     public static string BasePath = "/api/ide/v1/batch_get_detail_param";
@@ -43,15 +53,14 @@ public sealed partial class TraeChatUpstream(HttpClient? http = null) : IChatUps
     public async IAsyncEnumerable<UpstreamDelta> StreamAsync(
         Account account, ChatRequest request, [EnumeratorCancellation] CancellationToken ct)
     {
-        var body = BuildBody(request, account.AccountUid, account.DeviceId);
-        using var msg = new HttpRequestMessage(HttpMethod.Post, BaseUrl + ChatPath)
-        {
-            Content = new StringContent(body, Encoding.UTF8, "application/json"),
-        };
-        ApplyObservedHeaders(msg, account);
+        var path = UseLegacyEndpoint ? LegacyChatPath : ChatPath;
+        var body = UseLegacyEndpoint
+            ? BuildLegacyBody(request, account.AccountUid, account.DeviceId)
+            : BuildBody(request, account.AccountUid, account.DeviceId);
 
-        // 连接阶段单独走一个方法：迭代器里不能在 catch 体内 yield
-        var (response, openError) = await OpenAsync(Client, msg, ct);
+        // 连接阶段单独走方法：迭代器里不能在 catch 体内 yield。
+        // 明文优先，被上游加密层拒绝时自动改发加密体重试（进程级记忆）。
+        var (response, openError, prefetchedError) = await SendAsync(account, path, body, ct);
         if (openError != null)
         {
             AppLog.Error("pool", "上游调用异常: " + openError.Message);
@@ -64,9 +73,18 @@ public sealed partial class TraeChatUpstream(HttpClient? http = null) : IChatUps
             var status = (int)response!.StatusCode;
             var retryAfter = ReadRetryAfter(response);
 
-            if (response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
+            if (status == 401)
             {
-                yield return Fail("凭据被上游拒绝（HTTP " + status + "），请重新登录该账号", "auth_error", status, retryAfter);
+                yield return Fail("凭据被上游拒绝（HTTP 401），请重新登录该账号", "auth_error", status, retryAfter);
+                yield break;
+            }
+            if (status == 403)
+            {
+                var detail403 = prefetchedError ?? await SafeReadAsync(response, ct);
+                if (TraeAgentCrypto.IsAdmissionRejected(detail403))
+                    yield return Fail("上游拒绝请求（HTTP 403 准入/U002）：" + Truncate(detail403), "access_rejected", status, retryAfter);
+                else
+                    yield return Fail("凭据被上游拒绝（HTTP 403），请重新登录该账号", "auth_error", status, retryAfter);
                 yield break;
             }
             if (status == 429)
@@ -76,7 +94,7 @@ public sealed partial class TraeChatUpstream(HttpClient? http = null) : IChatUps
             }
             if (!response.IsSuccessStatusCode)
             {
-                var detail = await SafeReadAsync(response, ct);
+                var detail = prefetchedError ?? await SafeReadAsync(response, ct);
                 AppLog.Info("pool", $"上游请求体 {body.Length} 字节（model={request.Model}，正文不落日志）");
                 yield return Fail($"上游返回 HTTP {status}：{Truncate(detail)}", "upstream_error", status, retryAfter);
                 yield break;
@@ -180,6 +198,69 @@ public sealed partial class TraeChatUpstream(HttpClient? http = null) : IChatUps
             new ChatUpstreamError(message, type, status), retryAfter: retryAfter));
 
     /// <summary>
+    /// 发送请求并等响应头。明文优先：未置加密标志时发明文；若上游以加密层失败拒绝
+    /// （crypto decrypt failed 等）且能解析到 BASE_KEY，则置进程级加密标志并改发加密体重试一次。
+    /// 失败（含非 2xx）时把响应体先行读出以便调用方分类，避免二次读取。
+    /// </summary>
+    private async Task<(HttpResponseMessage? Response, ChatUpstreamError? Error, string? ErrorBody)> SendAsync(
+        Account account, string path, string plainBody, CancellationToken ct)
+    {
+        var url = BaseUrl + path;
+        var encrypted = TraeAgentMode.EncryptionRequired;
+        var key = encrypted ? TraeAgentCrypto.ResolveBaseKey(ManualBaseKey) : null;
+        if (encrypted && key == null) encrypted = false;   // 无可用 key 时退回明文
+
+        for (var attempt = 0; attempt < 2; attempt++)
+        {
+            var traceId = TraeAgentCrypto.NewTraceId();
+            var requestId = TraeAgentCrypto.NewRequestId();
+            var msg = new HttpRequestMessage(HttpMethod.Post, url);
+            if (encrypted)
+            {
+                var enc = TraeAgentCrypto.Encrypt(key!, Encoding.UTF8.GetBytes(plainBody));
+                msg.Content = new StringContent(enc.BodyB64, Encoding.UTF8, "application/json");
+                ApplyObservedHeaders(msg, account, traceId, requestId);
+                ApplyEncryptionHeaders(msg, enc);
+            }
+            else
+            {
+                msg.Content = new StringContent(plainBody, Encoding.UTF8, "application/json");
+                ApplyObservedHeaders(msg, account, traceId, requestId);
+            }
+
+            var (response, error) = await OpenAsync(Client, msg, ct);
+            if (error != null) return (null, error, null);
+
+            if (!response!.IsSuccessStatusCode)
+            {
+                var errBody = await SafeReadAsync(response, ct);
+                if (!encrypted && TraeAgentCrypto.IsEncryptionLayerFailure(errBody))
+                {
+                    key = TraeAgentCrypto.ResolveBaseKey(ManualBaseKey);
+                    if (key != null)
+                    {
+                        TraeAgentMode.SetEncryptionRequired(true);
+                        encrypted = true;
+                        response.Dispose();
+                        continue;
+                    }
+                }
+                return (response, null, errBody);
+            }
+            return (response, null, null);
+        }
+        return (null, new ChatUpstreamError("上游加密协商失败", "upstream_error", 502), null);
+    }
+
+    /// <summary>写入加密信封的三个请求头（X-Request-Pin / X-Requested-At / X-Requested-At-Ms）。</summary>
+    public static void ApplyEncryptionHeaders(HttpRequestMessage msg, EncryptedRequest enc)
+    {
+        msg.Headers.TryAddWithoutValidation("X-Request-Pin", enc.Pin);
+        msg.Headers.TryAddWithoutValidation("X-Requested-At", enc.RequestedAt);
+        msg.Headers.TryAddWithoutValidation("X-Requested-At-Ms", enc.RequestedAtMs);
+    }
+
+    /// <summary>
     /// 发出请求并等响应头。迭代器里不能在 catch 体内 yield，所以连接阶段单独成方法，
     /// 把失败当作返回值交给调用方。
     /// </summary>
@@ -230,15 +311,21 @@ public sealed partial class TraeChatUpstream(HttpClient? http = null) : IChatUps
         }
     }
 
-    /// <summary>按客户端实际观测到的请求头写入（固定标识，不按请求变化）。</summary>
+    /// <summary>按观测到的客户端标识写入请求头（固定标识 + 准入头）；trace/request id 自动生成。</summary>
     public static void ApplyObservedHeaders(HttpRequestMessage msg, Account account)
+        => ApplyObservedHeaders(msg, account, TraeAgentCrypto.NewTraceId(), TraeAgentCrypto.NewRequestId());
+
+    /// <summary>
+    /// 写入 cloud_agent 请求头：鉴权、客户端版本、设备标识与准入头。
+    /// 版本头对齐 3.4.42 / 20261217；x-helios / x-medusa 由 trace/request id 派生。
+    /// </summary>
+    public static void ApplyObservedHeaders(HttpRequestMessage msg, Account account, string traceId, string requestId)
     {
         var baseUri = BaseUrl;
 
-        msg.Headers.TryAddWithoutValidation("Accept", "*/*");
+        msg.Headers.TryAddWithoutValidation("Accept", "text/event-stream");
         msg.Headers.TryAddWithoutValidation("User-Agent", "TraeClient/TTNet");
-        // 鉴权方案：本项目对同一产品可用的调用用的是 Cloud-IDE-JWT（Bearer 会被判未认证），
-        // IDE 自身请求同时带 x-ide-token，两者都带上
+        // 鉴权方案：Cloud-IDE-JWT（Bearer 会被判未认证）；IDE 自身请求同时带 x-ide-token，两者都带上
         if (!string.IsNullOrEmpty(account.Token))
         {
             msg.Headers.TryAddWithoutValidation("Authorization", "Cloud-IDE-JWT " + account.Token);
@@ -246,26 +333,45 @@ public sealed partial class TraeChatUpstream(HttpClient? http = null) : IChatUps
         }
         if (!string.IsNullOrEmpty(account.Session))
             msg.Headers.TryAddWithoutValidation("Cookie", "X-Cloudide-Session=" + account.Session);
+
+        msg.Headers.TryAddWithoutValidation("x-uid", account.AccountUid ?? "");
         msg.Headers.TryAddWithoutValidation("x-user-region", "CN");
         msg.Headers.TryAddWithoutValidation("Referer", baseUri + BasePath);
         msg.Headers.TryAddWithoutValidation("Origin", baseUri);
 
         msg.Headers.TryAddWithoutValidation("x-app-id", AppId);
-        msg.Headers.TryAddWithoutValidation("app-version", "3.4.15");
-        msg.Headers.TryAddWithoutValidation("x-app-version-code", "20261029");
+        msg.Headers.TryAddWithoutValidation("x-app-version", TraeAgentCrypto.AgentVersion);
+        msg.Headers.TryAddWithoutValidation("x-app-version-code", TraeAgentCrypto.AgentVersionCode);
         msg.Headers.TryAddWithoutValidation("package-type", "stable_cn");
-        msg.Headers.TryAddWithoutValidation("x-ide-version", "3.4.15");
-        msg.Headers.TryAddWithoutValidation("x-ide-version-code", "20261029");
+        msg.Headers.TryAddWithoutValidation("x-plugin-channel", "stable_cn");
+        msg.Headers.TryAddWithoutValidation("x-ide-version", TraeAgentCrypto.AgentVersion);
+        msg.Headers.TryAddWithoutValidation("x-ide-version-code", TraeAgentCrypto.AgentVersionCode);
         msg.Headers.TryAddWithoutValidation("x-ide-version-type", "stable");
         msg.Headers.TryAddWithoutValidation("x-device-type", "windows");
         msg.Headers.TryAddWithoutValidation("x-device-id", account.DeviceId ?? "");
+        // 本地无独立 machine_id 来源，沿用设备号（准入头需非空）
+        msg.Headers.TryAddWithoutValidation("x-machine-id", account.DeviceId ?? "");
         msg.Headers.TryAddWithoutValidation("x-os-version", Uri.EscapeDataString(Environment.OSVersion.VersionString));
+        msg.Headers.TryAddWithoutValidation("x-harness", "1");
+        msg.Headers.TryAddWithoutValidation("x-bridge-transport", "aha");
+        msg.Headers.TryAddWithoutValidation("x-agent-host-type", "0");
+        msg.Headers.TryAddWithoutValidation("request-traffic-type", "prod");
         msg.Headers.TryAddWithoutValidation("x-lscbd-aid", "787976");
         msg.Headers.TryAddWithoutValidation("x-lscbd-platform", "windows");
+        msg.Headers.TryAddWithoutValidation("x-ss-dp", "787976");
         msg.Headers.TryAddWithoutValidation("x-lgw-req-sdk-type", "3");
-        msg.Headers.TryAddWithoutValidation("x-request-id", "req_" + Guid.NewGuid().ToString());
-        // 观测到但未复现的头部：x-device-brand / x-device-cpu（硬件型号，本机无等价值）、
-        // x-machine-id（设备指纹）、X-Helios / X-Medusa / X-Neptune（逐请求签名值）。
-        // 上游若强制校验会以 4xx 拒绝，响应内容见日志 pool 标签。
+
+        msg.Headers.TryAddWithoutValidation("x-tt-trace-id", traceId);
+        msg.Headers.TryAddWithoutValidation("x-custom-trace-id", traceId.Length >= 16 ? traceId[..16] : traceId);
+        var parent = traceId.Length >= 35 ? traceId[3..35] : traceId;
+        msg.Headers.TryAddWithoutValidation("x-flow-traceparent", "04-" + parent + "-" + Hex32Of(requestId) + "-01");
+        msg.Headers.TryAddWithoutValidation("x-request-id", requestId);
+        msg.Headers.TryAddWithoutValidation("x-trae-request-id", Hex32Of(requestId));
+        msg.Headers.TryAddWithoutValidation("x-helios", TraeAgentCrypto.HeliosHeaderValue(traceId));
+        msg.Headers.TryAddWithoutValidation("x-medusa", TraeAgentCrypto.MedusaHeaderValue(requestId));
     }
+
+    /// <summary>取 requestId 的 32 位十六进制主体（去掉 req_ 前缀）。</summary>
+    private static string Hex32Of(string requestId)
+        => requestId.StartsWith("req_", StringComparison.Ordinal) ? requestId[4..] : requestId;
 }
