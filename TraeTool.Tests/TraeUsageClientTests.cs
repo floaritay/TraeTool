@@ -123,4 +123,35 @@ public class TraeUsageClientTests
         Assert.Equal(99, fetched.Count);
         Assert.Equal(99, fetched.Select(x => x.SessionId).Distinct().Count());
     }
+
+    [Fact]
+    public async Task V2_continues_paging_when_cursor_present_even_if_page_short()
+    {
+        static string Page(int from, int count, string? next)
+        {
+            var sb = new StringBuilder("{\"items\":[");
+            for (var i = 0; i < count; i++)
+            {
+                if (i > 0) sb.Append(',');
+                sb.Append("{\"primary_aggregation_id\":\"u").Append(from + i)
+                  .Append("\",\"usage_amount\":1.0,\"models\":[{\"model\":\"m\"}],\"last_occurred_at\":1766400000000}");
+            }
+            sb.Append("],\"next_cursor\":").Append(next == null ? "null" : "\"" + next + "\"").Append('}');
+            return sb.ToString();
+        }
+
+        var calls = 0;
+        var client = Client(req =>
+        {
+            if (req.RequestUri!.AbsolutePath.Contains("group_by_session")) return "{}";
+            calls++;
+            return calls == 1 ? Page(0, 18, "c1") : Page(18, 2, null);
+        });
+
+        var day = Local(2026, 12, 23);
+        var fetched = await client.FetchAllAsync("t", null, day, day.AddSeconds(86399));
+
+        Assert.Equal(20, fetched.Count);   // 本页仅 18 条但仍有 next_cursor → 必须续页
+        Assert.Equal(2, calls);
+    }
 }

@@ -153,6 +153,9 @@ public sealed partial class TraeChatUpstream
             ["mcp_tool_list"] = mcpToolList,
             ["mcp_tool_name"] = mcpToolName,
         };
+        // 透传客户端输出/采样控制（迁移后不再丢失）
+        if (request.MaxTokens.HasValue) body["max_tokens"] = request.MaxTokens.Value;
+        if (request.Temperature.HasValue) body["temperature"] = request.Temperature.Value;
         return JsonSerializer.Serialize(body);
     }
 
