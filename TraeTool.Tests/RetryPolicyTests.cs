@@ -45,6 +45,26 @@ public class RetryPolicyTests
         => AssertSwitch(RetryPolicy.Decide(Err(403, "code 40110")), AccountPool.AuthCooldown);
 
     [Fact]
+    public void Code_4054_is_transient_with_short_cooldown()
+    {
+        var d = RetryPolicy.Decide(Err(400, """{"code":4054,"message":"busy"}"""));
+        Assert.Equal(RetryAction.SwitchAccount, d.Action);
+        Assert.Equal(TimeSpan.FromSeconds(60), d.Cooldown);
+    }
+
+    [Fact]
+    public void Code_4054_in_api_error_frame_is_transient()
+    {
+        var d = RetryPolicy.Decide(Err(200, """{"code":4054,"message":"busy"}""", "api_error"));
+        Assert.Equal(RetryAction.SwitchAccount, d.Action);
+        Assert.Equal(TimeSpan.FromSeconds(60), d.Cooldown);
+    }
+
+    [Fact]
+    public void Code_40540_is_not_treated_as_4054()
+        => Assert.Equal(RetryAction.Fatal, RetryPolicy.Decide(Err(400, "code 40540")).Action);
+
+    [Fact]
     public void Empty_completion_switches_without_cooldown()
         => AssertSwitch(RetryPolicy.Decide(Err(502, "上游已返回完成但没有文本内容", "empty_completion")), null);
 

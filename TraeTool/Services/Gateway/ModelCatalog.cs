@@ -134,7 +134,18 @@ public static partial class ModelCatalog
         AppSettings cfg, Account? account, HttpClient? http)
     {
         // 共享拉取不跟随单个请求的取消令牌
-        var entries = await FetchOfficialEntriesAsync(cfg, account, http, CancellationToken.None);
+        IReadOnlyList<ModelEntry>? entries;
+        if (http != null)
+        {
+            // 注入传输（测试）：按传入账号单次拉取
+            entries = await FetchOfficialEntriesAsync(cfg, account, http, CancellationToken.None);
+        }
+        else
+        {
+            // 生产：逐账号顺延，首个成功即用；都不在配置内时退回传入账号
+            entries = await FetchOfficialEntriesSequentialAsync(cfg, null, CancellationToken.None)
+                      ?? await FetchOfficialEntriesAsync(cfg, account, null, CancellationToken.None);
+        }
         lock (Gate)
         {
             if (entries is { Count: > 0 })

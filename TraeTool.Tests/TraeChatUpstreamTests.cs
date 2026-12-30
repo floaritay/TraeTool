@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Http;
 using System.Text;
+using System.Text.Json;
 using TraeTool.Models;
 using TraeTool.Services;
 using TraeTool.Services.Gateway;
@@ -450,5 +451,27 @@ data:{""finish_reason"":""stop""}
             TraeChatUpstream.ManualBaseKey = null;
             TraeAgentMode.Reset();
         }
+    }
+
+    [Fact]
+    public void Conversation_id_is_stable_per_account_and_first_user_text()
+    {
+        static string ConvId(string json)
+        {
+            using var doc = JsonDocument.Parse(json);
+            return doc.RootElement.GetProperty("conversation_id").GetString()!;
+        }
+
+        var req = new ChatRequest("m", new[] { new ChatMessage("user", "hello") }, false, null, null);
+        var a = ConvId(TraeChatUpstream.BuildBody(req, "uid-1", "dev"));
+        var b = ConvId(TraeChatUpstream.BuildBody(req, "uid-1", "dev"));
+        var otherText = ConvId(TraeChatUpstream.BuildBody(
+            new ChatRequest("m", new[] { new ChatMessage("user", "another") }, false, null, null), "uid-1", "dev"));
+        var otherUid = ConvId(TraeChatUpstream.BuildBody(req, "uid-2", "dev"));
+
+        Assert.Equal(a, b);             // 同账号 + 同首条用户文本 → 稳定
+        Assert.NotEqual(a, otherText);  // 首条文本变 → 变
+        Assert.NotEqual(a, otherUid);   // 换账号 → 变
+        Assert.Matches("^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$", a);
     }
 }

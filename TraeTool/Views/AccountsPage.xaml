@@ -81,6 +81,21 @@
                         <TextBlock Text="账号列表" Style="{StaticResource CardTitle}" Margin="0"/>
                     </DockPanel>
 
+                    <StackPanel Orientation="Horizontal" Margin="0,0,0,6">
+                        <Button Style="{StaticResource GhostButton}" Margin="0,0,8,0" Padding="10,4"
+                                Command="{Binding ExportSelectedCommand}"
+                                IsEnabled="{Binding Busy, Converter={x:Static views:InvertBoolConverter.Instance}}"
+                                ToolTip="导出勾选账号的非敏感信息（不含 Token/Session/设备号）">
+                            <TextBlock Text="批量导出" Style="{StaticResource BtnMain}"/>
+                        </Button>
+                        <Button Style="{StaticResource GhostDangerButton}" Padding="10,4"
+                                Command="{Binding DeleteSelectedCommand}"
+                                IsEnabled="{Binding Busy, Converter={x:Static views:InvertBoolConverter.Instance}}"
+                                ToolTip="删除勾选的账号及其本机登录态">
+                            <TextBlock Text="批量删除" Style="{StaticResource BtnMain}"/>
+                        </Button>
+                    </StackPanel>
+
                     <ItemsControl ItemsSource="{Binding Rows}">
                         <ItemsControl.ItemTemplate>
                             <DataTemplate DataType="{x:Type vm:AccountRowViewModel}">
@@ -98,13 +113,19 @@
                                     </Border.Style>
                                     <Grid>
                                         <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="Auto"/>
                                             <ColumnDefinition Width="*"/>
                                             <ColumnDefinition Width="Auto"/>
                                         </Grid.ColumnDefinitions>
 
+                                        <CheckBox Grid.Column="0" Style="{StaticResource Check}"
+                                                  IsChecked="{Binding Selected}"
+                                                  VerticalAlignment="Center" Margin="2,0,10,0"
+                                                  ToolTip="勾选以批量导出/删除"/>
+
                                         <!-- 头像 + 主信息（Grid 36|*：横向 StackPanel 会给子元素
                                              无限宽度，详情会画出列外钻到按钮底下——同切换页修法） -->
-                                        <Grid Grid.Column="0">
+                                        <Grid Grid.Column="1">
                                             <Grid.ColumnDefinitions>
                                                 <ColumnDefinition Width="36"/>
                                                 <ColumnDefinition Width="*"/>
@@ -207,7 +228,7 @@
                                         </Grid>
 
                                         <!-- 操作组（10.3 小字：登录/删除双行） -->
-                                        <StackPanel Grid.Column="1" Orientation="Horizontal"
+                                        <StackPanel Grid.Column="2" Orientation="Horizontal"
                                                     VerticalAlignment="Center">
                                             <!-- 分组：与「参与签到」同行同基线；空时显示「分组」占位提示 -->
                                             <Grid Width="86" VerticalAlignment="Center" Margin="0,0,10,0">
