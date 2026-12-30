@@ -225,4 +225,52 @@ public class TraeSseParserTests
         Assert.Equal("stop", outcome.FinishReason);
         Assert.False(outcome.Truncated);
     }
+
+    // ---------- cloud_agent（create_agent_task）事件流 ----------
+
+    [Fact]
+    public void Cloud_agent_thought_frames_stream_content()
+    {
+        var parser = new TraeSseParser();
+        var d1 = Assert.Single(Feed(parser, "event: thought", """data: {"thought":"p","reasoning_content":""}""", ""));
+        var d2 = Assert.Single(Feed(parser, "event: thought", """data: {"thought":"ong","reasoning_content":""}""", ""));
+        Assert.Equal("p", d1.Content);
+        Assert.Equal("ong", d2.Content);
+        Assert.True(parser.SawText);
+    }
+
+    [Fact]
+    public void Cloud_agent_history_assistant_is_content_fallback()
+    {
+        var parser = new TraeSseParser();
+        // 无 thought 流，只有 history 帧的 assistant 消息
+        var msgs = "{\\\"raw_messages\\\":[{\\\"role\\\":\\\"assistant\\\",\\\"content\\\":[{\\\"type\\\":\\\"text\\\",\\\"text\\\":\\\"pong\\\"}]}]}";
+        var delta = Assert.Single(Feed(parser, "event: history",
+            "data: {\"history_data\":{\"messages\":\"" + msgs + "\"}}", ""));
+        Assert.Equal("pong", delta.Content);
+    }
+
+    [Fact]
+    public void Cloud_agent_history_user_message_is_ignored()
+    {
+        var parser = new TraeSseParser();
+        var msgs = "{\\\"raw_messages\\\":[{\\\"role\\\":\\\"user\\\",\\\"content\\\":[{\\\"type\\\":\\\"text\\\",\\\"text\\\":\\\"hi\\\"}]}]}";
+        Assert.Empty(Feed(parser, "event: history",
+            "data: {\"history_data\":{\"messages\":\"" + msgs + "\"}}", ""));
+    }
+
+    [Fact]
+    public void Cloud_agent_token_usage_and_turn_completion_finish()
+    {
+        var parser = new TraeSseParser();
+        Feed(parser, "event: thought", """data: {"thought":"ok"}""", "");
+        Feed(parser, "event: token_usage", """data: {"prompt_tokens":12,"completion_tokens":3}""", "");
+        Feed(parser, "event: turn_completion", """data: {"task_completion":true}""", "");
+
+        var outcome = Assert.Single(parser.Finish()).Outcome!;
+        Assert.Equal("stop", outcome.FinishReason);
+        Assert.False(outcome.Truncated);
+        Assert.Equal(12, outcome.PromptTokens);
+        Assert.Equal(3, outcome.CompletionTokens);
+    }
 }
