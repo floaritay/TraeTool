@@ -273,4 +273,28 @@ public class TraeSseParserTests
         Assert.Equal(12, outcome.PromptTokens);
         Assert.Equal(3, outcome.CompletionTokens);
     }
+
+    [Fact]
+    public void Cloud_agent_history_after_thought_appends_answer_when_different()
+    {
+        var parser = new TraeSseParser();
+        var t = Assert.Single(Feed(parser, "event: thought", """data: {"thought":"推理过程","reasoning_content":"推理过程"}""", ""));
+        Assert.Equal("推理过程", t.Content);
+
+        var msgs = "{\\\"raw_messages\\\":[{\\\"role\\\":\\\"assistant\\\",\\\"content\\\":[{\\\"type\\\":\\\"text\\\",\\\"text\\\":\\\"最终答案\\\"}]}]}";
+        var h = Assert.Single(Feed(parser, "event: history",
+            "data: {\"history_data\":{\"messages\":\"" + msgs + "\"}}", ""));
+        Assert.Equal("最终答案", h.Content);   // 答案只在 history → 必须补发
+    }
+
+    [Fact]
+    public void Cloud_agent_history_duplicate_of_thought_is_deduped()
+    {
+        var parser = new TraeSseParser();
+        Feed(parser, "event: thought", """data: {"thought":"pong","reasoning_content":""}""", "");
+        var msgs = "{\\\"raw_messages\\\":[{\\\"role\\\":\\\"assistant\\\",\\\"content\\\":[{\\\"type\\\":\\\"text\\\",\\\"text\\\":\\\"pong\\\"}]}]}";
+        var deltas = Feed(parser, "event: history",
+            "data: {\"history_data\":{\"messages\":\"" + msgs + "\"}}", "");
+        Assert.Empty(deltas);   // 与已外发 thought 相同 → 去重不重发
+    }
 }

@@ -89,13 +89,13 @@ public sealed class TraeUsageClient
             string? cursor = null;
             for (var page = 0; page < maxPages; page++)
             {
-                var (pageItems, nextCursor, fullPage) = await GetUsagePrimaryPageAsync(token, session, date, cursor, pageSize);
+                var (pageItems, nextCursor) = await GetUsagePrimaryPageAsync(token, session, date, cursor, pageSize);
                 foreach (var it in pageItems)
                 {
                     if (!seen.Add(it.Id)) continue;   // 跨页重复 primary_aggregation_id 去重
                     items.Add(ToRecord(it, day));
                 }
-                if (!fullPage) break;
+                // 以 next_cursor 判定是否续页（不因本页解析后条目变少而提前中断）
                 if (string.IsNullOrEmpty(nextCursor)) break;
                 cursor = nextCursor;
             }
@@ -146,7 +146,7 @@ public sealed class TraeUsageClient
         }
     }
 
-    private async Task<(List<V2Item> Items, string? NextCursor, bool FullPage)> GetUsagePrimaryPageAsync(
+    private async Task<(List<V2Item> Items, string? NextCursor)> GetUsagePrimaryPageAsync(
         string token, string? session, string date, string? cursor, int pageSize)
     {
         var items = new List<V2Item>();
@@ -165,7 +165,7 @@ public sealed class TraeUsageClient
             using var resp = await _http.SendAsync(req);
             var json = await resp.Content.ReadAsStringAsync();
             AppLog.Info("usage", $"query_primary date={date} -> HTTP {(int)resp.StatusCode} len={json.Length}");
-            if (string.IsNullOrWhiteSpace(json)) return (items, null, false);
+            if (string.IsNullOrWhiteSpace(json)) return (items, null);
 
             using var doc = JsonDocument.Parse(json);
             if (doc.RootElement.TryGetProperty("items", out var arr) && arr.ValueKind == JsonValueKind.Array)
@@ -178,13 +178,13 @@ public sealed class TraeUsageClient
             }
             var next = doc.RootElement.TryGetProperty("next_cursor", out var nc) &&
                        nc.ValueKind == JsonValueKind.String ? nc.GetString() : null;
-            return (items, next, items.Count >= pageSize);
+            return (items, next);
         }
         catch (Exception ex)
         {
             LastError = ex.Message;
             AppLog.Error("usage", "query_primary 异常: " + ex.Message);
-            return (items, null, false);
+            return (items, null);
         }
     }
 

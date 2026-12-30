@@ -16,6 +16,7 @@ public sealed class TraeSseParser
 
     private readonly StringBuilder _data = new();
     private readonly StringBuilder _raw = new();   // 错误文案要引原文，只留开头一段
+    private readonly StringBuilder _contentSeen = new();   // 已外发的正文，用于 history 兜底去重
 
     private const int RawLimit = 512;
 
@@ -171,6 +172,7 @@ public sealed class TraeSseParser
                 var reasoning = ReadReasoning(root);
                 SawText |= thought.Length > 0 || reasoning.Length > 0;
                 if (thought.Length == 0 && reasoning.Length == 0) return null;
+                if (thought.Length > 0) _contentSeen.Append(thought);
                 return new UpstreamDelta(
                     Content: thought.Length > 0 ? thought : null,
                     Reasoning: reasoning.Length > 0 ? reasoning : null);
@@ -184,9 +186,12 @@ public sealed class TraeSseParser
                     SawToolCalls = true;
                     return new UpstreamDelta(ToolCalls: tools);
                 }
-                if (text.Length > 0 && !SawText)
+                // history 的 assistant 正文作为兜底：已通过 thought/正文外发过同样内容则跳过（去重），
+                // 否则补发（例如思考模型把推理走 reasoning_content、真正答案只在 history 里）。
+                if (text.Length > 0 && !_contentSeen.ToString().Contains(text, StringComparison.Ordinal))
                 {
                     SawText = true;
+                    _contentSeen.Append(text);
                     return new UpstreamDelta(Content: text);
                 }
                 return null;
@@ -220,6 +225,7 @@ public sealed class TraeSseParser
                 SawText |= content.Length > 0 || reasoning.Length > 0;
                 SawToolCalls |= tools != null;
                 if (content.Length == 0 && reasoning.Length == 0 && tools == null) return null;
+                if (content.Length > 0) _contentSeen.Append(content);
                 return new UpstreamDelta(
                     Content: content.Length > 0 ? content : null,
                     Reasoning: reasoning.Length > 0 ? reasoning : null,
@@ -262,6 +268,7 @@ public sealed class TraeSseParser
             if (string.IsNullOrEmpty(chunk)) return null;
 
             SawText = true;
+            _contentSeen.Append(chunk);
             return new UpstreamDelta(Content: chunk);
         }
     }

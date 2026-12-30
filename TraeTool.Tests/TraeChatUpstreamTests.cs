@@ -474,4 +474,15 @@ data:{""finish_reason"":""stop""}
         Assert.NotEqual(a, otherUid);   // 换账号 → 变
         Assert.Matches("^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$", a);
     }
+
+    [Fact]
+    public void BuildBody_cloud_agent_carries_max_tokens_and_temperature()
+    {
+        var json = TraeChatUpstream.BuildBody(
+            new ChatRequest("m", new[] { new ChatMessage("user", "hi") }, false, 0.3, 128),
+            "uid", "dev");
+
+        Assert.Contains(Q("max_tokens") + ":128", json);
+        Assert.Contains(Q("temperature") + ":0.3", json);
+    }
 }
