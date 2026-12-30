@@ -38,11 +38,13 @@ public partial class App : System.Windows.Application
         }
 
         // --page=xxx 指定启动页（截图/自动化）；--wizard-preview 向导演示；
-        // --selftest-update=<feed> 自动更新端到端自检（检查→下载→脚本接管重启）
+        // --selftest-update=<feed> 自动更新端到端自检（检查→下载→脚本接管重启）；
+        // --selftest-runtime=<file> 启动自检：初始化完成后写 marker 并退出（CI 验证自包含与 SQLite 可用）
         bool wizardPreview = false;
         bool selftestImport = false;
         bool updateFailed = false;
         string? selftestUpdate = null;
+        string? selftestRuntime = null;
         foreach (var arg in e.Args)
         {
             if (arg.StartsWith("--page=", StringComparison.OrdinalIgnoreCase))
@@ -51,6 +53,8 @@ public partial class App : System.Windows.Application
                 wizardPreview = true;
             else if (arg.StartsWith("--selftest-update=", StringComparison.OrdinalIgnoreCase))
                 selftestUpdate = arg["--selftest-update=".Length..];
+            else if (arg.StartsWith("--selftest-runtime=", StringComparison.OrdinalIgnoreCase))
+                selftestRuntime = arg["--selftest-runtime=".Length..];
             else if (string.Equals(arg, "--selftest-import", StringComparison.OrdinalIgnoreCase))
                 selftestImport = true;
             else if (string.Equals(arg, "--update-failed", StringComparison.OrdinalIgnoreCase))
@@ -67,6 +71,30 @@ public partial class App : System.Windows.Application
             System.Windows.MessageBox.Show("初始化数据目录/数据库失败：" + ex.Message, "TraeTool",
                 System.Windows.MessageBoxButton.OK, System.Windows.MessageBoxImage.Error);
             Shutdown(1);
+            return;
+        }
+
+        // 启动自检：Init 成功（含打开 SQLite 库）即写 marker 后退出，不建窗口。
+        // CI 在剥离 .NET 运行时的环境中运行，marker 出现即证明单文件内置运行时与原生库可加载。
+        if (selftestRuntime != null)
+        {
+            try
+            {
+                var info =
+                    $"framework={System.Runtime.InteropServices.RuntimeInformation.FrameworkDescription}\n" +
+                    $"version={Environment.Version}\n" +
+                    $"processPath={Environment.ProcessPath}\n" +
+                    $"baseDir={AppContext.BaseDirectory}\n";
+                System.IO.File.WriteAllText(selftestRuntime, info);
+                AppLog.Info("app", "selftest-runtime 完成: " + info.Replace('\n', ' '));
+            }
+            catch (Exception ex)
+            {
+                AppLog.Error("app", "selftest-runtime 写 marker 失败: " + ex);
+                Shutdown(2);
+                return;
+            }
+            Shutdown(0);
             return;
         }
 

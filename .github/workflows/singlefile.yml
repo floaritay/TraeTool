@@ -1,0 +1,220 @@
+name: Single-file release
+
+# 产出并验证「自包含单文件」发行包（单个 TraeTool.exe，内置 .NET 8，目标机无需预装 .NET）。
+# 本机无外网 NuGet，单文件首次发布需还原运行时包，因此在 windows-latest 上执行。
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+jobs:
+  singlefile:
+    runs-on: windows-latest
+    permissions:
+      contents: write   # 打 tag 时向 GitHub Release 上传资产
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Restore
+        run: dotnet restore TraeTool.sln
+
+      - name: Build (Release)
+        run: dotnet build TraeTool.sln -c Release --no-restore
+
+      - name: Publish self-contained single file and package
+        run: python -I tools/make_release.py --single-file
+
+      - name: Build directory-mode package
+        run: python -I tools/make_release.py
+
+      - name: Assert single-file package contents
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = [regex]::Match((Get-Content TraeTool/TraeTool.csproj -Raw), '<Version>([^<]+)</Version>').Groups[1].Value
+          $zip = "dist/TraeTool-$ver-singlefile.zip"
+          $shaFile = "$zip.sha256"
+          if (-not (Test-Path $zip))     { Write-Host "::error::missing $zip"; exit 1 }
+          if (-not (Test-Path $shaFile)) { Write-Host "::error::missing $shaFile"; exit 1 }
+
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $z = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path $zip))
+          $names = @($z.Entries | ForEach-Object { $_.FullName })
+          $z.Dispose()
+          Write-Host "zip entries: $($names -join ', ')"
+          # 根目录恰好只有 TraeTool.exe 一个文件（无其他 dll/json/runtimes）
+          if (($names.Count -ne 1) -or ($names[0] -ne 'TraeTool.exe')) {
+            Write-Host "::error::single-file zip root must contain only TraeTool.exe, got: $($names -join ',')"
+            exit 1
+          }
+
+          # 同名 .sha256，格式为 "<hex>  <文件名>"
+          $shaText = (Get-Content $shaFile -Raw).Trim()
+          if ($shaText -notmatch "^[0-9a-f]{64}  TraeTool-$([regex]::Escape($ver))-singlefile\.zip$") {
+            Write-Host "::error::bad sha256 format: $shaText"
+            exit 1
+          }
+          Write-Host "sha256 ok: $shaText"
+
+          # 自包含单文件体积下限：框架依赖包只有数 MB，这里应当上百 MB
+          $zipSize = (Get-Item $zip).Length
+          Write-Host "zip size: $zipSize bytes"
+          if ($zipSize -lt 40MB) {
+            Write-Host "::error::single-file zip too small ($zipSize) - not self-contained?"
+            exit 1
+          }
+
+      - name: Startup without installed .NET (stripped runtime lookup)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = [regex]::Match((Get-Content TraeTool/TraeTool.csproj -Raw), '<Version>([^<]+)</Version>').Groups[1].Value
+          $zip = "dist/TraeTool-$ver-singlefile.zip"
+
+          $work = Join-Path $env:RUNNER_TEMP ("sf_run_" + [guid]::NewGuid().ToString('N'))
+          $app = Join-Path $work 'app'
+          New-Item -ItemType Directory -Path $app -Force | Out-Null
+          Expand-Archive -Path $zip -DestinationPath $app -Force
+          $exe = Join-Path $app 'TraeTool.exe'
+          $marker = Join-Path $work 'marker.txt'
+
+          # runner 为一次性环境，运行数据写入其自身 profile；这里同时把 APPDATA/LOCALAPPDATA 指向临时目录（尽力而为，Known Folder 不保证跟随）
+          $env:APPDATA = Join-Path $work 'appdata'
+          $env:LOCALAPPDATA = Join-Path $work 'localappdata'
+          New-Item -ItemType Directory -Path $env:APPDATA -Force | Out-Null
+          New-Item -ItemType Directory -Path $env:LOCALAPPDATA -Force | Out-Null
+          # 剥离已安装的 .NET：指向不存在的 DOTNET_ROOT、禁用多级查找、PATH 去掉 dotnet
+          $env:DOTNET_ROOT = 'C:\nonexistent-dotnet'
+          $env:DOTNET_ROOT_X64 = 'C:\nonexistent-dotnet'
+          $env:DOTNET_MULTILEVEL_LOOKUP = '0'
+          $env:PATH = (($env:PATH -split ';') | Where-Object { $_ -notmatch 'dotnet' }) -join ';'
+
+          $p = Start-Process -FilePath $exe -ArgumentList "--selftest-runtime=$marker" -PassThru
+          if (-not $p.WaitForExit(60000)) {
+            try { $p.Kill() } catch {}
+            Write-Host "::error::single-file exe did not exit within 60s (likely failed to start)"
+            exit 1
+          }
+          Write-Host "exit code: $($p.ExitCode)"
+          if ($p.ExitCode -ne 0) { Write-Host "::error::selftest-runtime exit=$($p.ExitCode)"; exit 1 }
+          if (-not (Test-Path $marker)) { Write-Host "::error::marker not written - managed runtime did not start"; exit 1 }
+
+          $info = Get-Content $marker -Raw
+          Write-Host $info
+          if ($info -notmatch 'framework=\.NET 8') { Write-Host "::error::unexpected framework: $info"; exit 1 }
+          # baseDir/processPath 必须指向解压目录，而非单文件自解压临时目录（自启项依赖此行为）
+          if ($info -notmatch [regex]::Escape("processPath=$exe")) {
+            Write-Host "::error::processPath not the launched exe"; exit 1
+          }
+          if ($info -notmatch [regex]::Escape("baseDir=$app")) {
+            Write-Host "::error::AppContext.BaseDirectory not the exe directory"; exit 1
+          }
+
+      - name: Update transition old multi-file install -> single-file
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = [regex]::Match((Get-Content TraeTool/TraeTool.csproj -Raw), '<Version>([^<]+)</Version>').Groups[1].Value
+          $zip = "dist/TraeTool-$ver-singlefile.zip"
+
+          $work = Join-Path $env:RUNNER_TEMP ("upd_" + [guid]::NewGuid().ToString('N'))
+          $appDir = Join-Path $work 'app'
+          $stg = Join-Path $work 'stg'
+          New-Item -ItemType Directory -Path (Join-Path $appDir 'runtimes\win-x64\native') -Force | Out-Null
+          New-Item -ItemType Directory -Path $stg -Force | Out-Null
+          # 模拟旧「目录模式」安装：exe + 程序集 dll + deps.json + 原生库
+          Set-Content (Join-Path $appDir 'TraeTool.exe') 'old-dir-mode-exe'
+          Set-Content (Join-Path $appDir 'TraeTool.Core.dll') 'old'
+          Set-Content (Join-Path $appDir 'TraeTool.deps.json') '{}'
+          Set-Content (Join-Path $appDir 'runtimes\win-x64\native\e_sqlite3.dll') 'old'
+          # 暂存单文件包
+          Expand-Archive -Path $zip -DestinationPath $stg -Force
+
+          # 与 UpdateService.BuildApplyScript(cleanStale:true) 等价的覆盖+清理脚本（xcopy 后清理旧程序文件）
+          $bat = Join-Path $work 'apply.bat'
+          $batLines = @(
+            '@echo off',
+            'setlocal',
+            ('set "STG=' + $stg + '"'),
+            ('set "APP=' + $appDir + '"'),
+            'xcopy /s /e /y "%STG%\*" "%APP%\" >nul',
+            'if errorlevel 1 exit /b 2',
+            'del /q "%APP%\*.dll" 2>nul',
+            'del /q "%APP%\*.pdb" 2>nul',
+            'del /q "%APP%\TraeTool.deps.json" 2>nul',
+            'del /q "%APP%\TraeTool.runtimeconfig.json" 2>nul',
+            'if exist "%APP%\runtimes" rmdir /s /q "%APP%\runtimes"',
+            'exit /b 0'
+          )
+          Set-Content -Path $bat -Value ($batLines -join "`r`n") -Encoding Ascii
+          & cmd /c $bat
+          if ($LASTEXITCODE -ne 0) { Write-Host "::error::apply script failed exit=$LASTEXITCODE"; exit 1 }
+
+          $left = @(Get-ChildItem -Recurse -File $appDir | ForEach-Object { $_.FullName.Substring($appDir.Length + 1).Replace('\','/') })
+          Write-Host "remaining files: $($left -join ', ')"
+          if (($left.Count -ne 1) -or ($left[0] -ne 'TraeTool.exe')) {
+            Write-Host "::error::stale files left after single-file install: $($left -join ', ')"
+            exit 1
+          }
+          $newSize = (Get-Item (Join-Path $appDir 'TraeTool.exe')).Length
+          Write-Host "installed exe size: $newSize bytes"
+          if ($newSize -lt 40MB) {
+            Write-Host "::error::exe was not replaced by the single-file build"
+            exit 1
+          }
+
+          # 从安装目录真正启动「新版本」：确认覆盖后能重启，且不因旧 dll 残留报错
+          $marker = Join-Path $work 'installed_marker.txt'
+          $p = Start-Process -FilePath (Join-Path $appDir 'TraeTool.exe') -ArgumentList "--selftest-runtime=$marker" -PassThru
+          if (-not $p.WaitForExit(60000)) {
+            try { $p.Kill() } catch {}
+            Write-Host "::error::installed exe did not exit within 60s after upgrade"
+            exit 1
+          }
+          if (($p.ExitCode -ne 0) -or (-not (Test-Path $marker))) {
+            Write-Host "::error::upgraded exe failed to start from install dir (exit=$($p.ExitCode))"
+            exit 1
+          }
+          Write-Host "upgraded exe started OK:"; Write-Host (Get-Content $marker -Raw)
+
+      - name: Upload single-file package (run artifact)
+        uses: actions/upload-artifact@v4
+        with:
+          name: TraeTool-singlefile
+          path: dist/TraeTool-*-singlefile.zip*
+          if-no-files-found: error
+
+      - name: Upload release assets (tag only)
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = [regex]::Match((Get-Content TraeTool/TraeTool.csproj -Raw), '<Version>([^<]+)</Version>').Groups[1].Value
+          $tag = $env:GITHUB_REF_NAME
+          # 单文件包（含同名 .sha256）与目录包（含同名 .sha256）一并上传；
+          # 更新器已优先选 *-singlefile.zip，二者共存时不会误取目录包。
+          $files = @(
+            "dist/TraeTool-$ver-singlefile.zip",
+            "dist/TraeTool-$ver-singlefile.zip.sha256",
+            "dist/TraeTool-$ver.zip",
+            "dist/TraeTool-$ver.zip.sha256"
+          )
+          foreach ($f in $files) {
+            if (-not (Test-Path $f)) { Write-Host "::error::missing release asset $f"; exit 1 }
+          }
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $tag --title "TraeTool $tag" --verify-tag `
+              --notes "TraeTool $tag`n`n自包含单文件：解压得到单个 TraeTool.exe，目标机无需预装 .NET 8。"
+            if ($LASTEXITCODE -ne 0) { Write-Host "::error::gh release create failed"; exit 1 }
+          }
+          gh release upload $tag $files --clobber
+          if ($LASTEXITCODE -ne 0) { Write-Host "::error::gh release upload failed"; exit 1 }
+          Write-Host "release $tag assets uploaded:"; gh release view $tag --json assets --jq '.assets[].name'

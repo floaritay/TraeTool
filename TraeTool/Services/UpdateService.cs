@@ -97,10 +97,9 @@ public static class UpdateService
                         }
                     }
                 }
-                // 多个 zip（普通包 + 单文件包）时选第一个带校验和的：
-                // 下载地址与校验和必须来自同一个包，混用两个包的摘要会永久校验失败
-                var chosen = zips.FirstOrDefault(z => z.Digest != null || shaAssets.ContainsKey(z.Name));
-                if (chosen.Url == null) chosen = zips.FirstOrDefault();
+                // 同一 release 可能同时挂「目录包」与「单文件包」：优先单文件包（真正的单 exe 分发）。
+                // 下载地址与校验和必须来自同一个包，混用两个包的摘要会永久校验失败。
+                var chosen = SelectPackage(zips, shaAssets);
                 url = chosen.Url;
                 sha256 = chosen.Digest;
                 if (string.IsNullOrEmpty(url))
@@ -133,6 +132,31 @@ public static class UpdateService
         {
             return new UpdateCheck(null, false, "检查更新失败：" + ex.Message);
         }
+    }
+
+    /// <summary>
+    /// 从一组 zip 资产中挑选安装包：优先 `*-singlefile.zip`，其次其它。同优先级内先取带校验和
+    /// （资产自带 digest 或存在同名 .sha256 资产）的；都没有校验和时退回该优先级第一个。
+    /// 下载地址与校验和必须来自同一个包，故只返回同一资产的 Name/Url/Digest。
+    /// </summary>
+    public static (string Name, string Url, string? Digest) SelectPackage(
+        IEnumerable<(string Name, string Url, string? Digest)> zips,
+        IReadOnlyDictionary<string, string> shaAssets)
+    {
+        bool SingleFile(string name) => name.EndsWith("-singlefile.zip", StringComparison.OrdinalIgnoreCase);
+        bool HasChecksum((string Name, string Url, string? Digest) z) => z.Digest != null || shaAssets.ContainsKey(z.Name);
+
+        var list = zips.ToList();
+        var preferred = list.Where(z => SingleFile(z.Name)).ToList();
+        var rest = list.Where(z => !SingleFile(z.Name)).ToList();
+
+        var p = preferred.FirstOrDefault(HasChecksum);
+        if (p.Url != null) return p;
+        var r = rest.FirstOrDefault(HasChecksum);
+        if (r.Url != null) return r;
+        var pf = preferred.FirstOrDefault();
+        if (pf.Url != null) return pf;
+        return rest.FirstOrDefault();
     }
 
     /// <summary>下载并解压到暂存区；返回 staging 目录或错误文本。更新源给出校验和时强制比对。</summary>
@@ -233,6 +257,52 @@ public static class UpdateService
     }
 
     /// <summary>
+    /// 暂存目录是否是单文件包：根目录没有任何 .dll、也没有 runtimes 目录。
+    /// 目录模式包根目录带大量程序集 dll，可据此区分；用于决定安装时是否清理旧目录残留的程序文件。
+    /// </summary>
+    public static bool IsSingleFilePackage(string stagingDir)
+    {
+        if (!File.Exists(Path.Combine(stagingDir, "TraeTool.exe"))) return false;
+        if (Directory.GetFiles(stagingDir, "*.dll").Length > 0) return false;
+        if (Directory.Exists(Path.Combine(stagingDir, "runtimes"))) return false;
+        return true;
+    }
+
+    /// <summary>
+    /// 生成安装脚本：等本进程退出 → xcopy 覆盖 →（可选）清理旧目录残留 → 启动新版本 → 自删。
+    /// cleanStale=true 用于把旧「目录模式」安装升级为「单文件」：单个 exe 不依赖旁路 dll，
+    /// 覆盖后清掉旧 dll/runtimes，避免新进程按旧探测路径加载到过期程序集；只在 xcopy 成功后才清，
+    /// 失败则保留旧版本可回退。脚本必须纯 ASCII（避免 CN locale 下编码损坏）。
+    /// </summary>
+    public static string BuildApplyScript(int pid, string exePath, string stagingDir, string appDir, bool cleanStale)
+    {
+        var sb = new StringBuilder();
+        sb.AppendLine("@echo off");
+        sb.AppendLine("setlocal");
+        AppendWaitForExit(sb, pid, exePath);
+        sb.AppendLine($"set \"STG={stagingDir}\"");
+        sb.AppendLine($"set \"APP={appDir}\"");
+        sb.AppendLine("xcopy /s /e /y \"%STG%\\*\" \"%APP%\\\" >nul");
+        sb.AppendLine("if errorlevel 1 goto installfailed");
+        if (cleanStale)
+        {
+            sb.AppendLine("del /q \"%APP%\\*.dll\" 2>nul");
+            sb.AppendLine("del /q \"%APP%\\*.pdb\" 2>nul");
+            sb.AppendLine("del /q \"%APP%\\TraeTool.deps.json\" 2>nul");
+            sb.AppendLine("del /q \"%APP%\\TraeTool.runtimeconfig.json\" 2>nul");
+            sb.AppendLine("if exist \"%APP%\\runtimes\" rmdir /s /q \"%APP%\\runtimes\"");
+        }
+        sb.AppendLine($"start \"\" \"{exePath}\"");
+        sb.AppendLine("goto installdone");
+        sb.AppendLine(":installfailed");
+        sb.AppendLine($"start \"\" \"{exePath}\" --update-failed");
+        sb.AppendLine(":installdone");
+        sb.AppendLine("endlocal");
+        sb.AppendLine("del \"%~f0\"");
+        return sb.ToString();
+    }
+
+    /// <summary>
     /// 写等待脚本并重启安装：bat 等本进程退出 → xcopy 覆盖 → 启动新版本 → 自删。
     /// 必须经 AppServices.ForceExit 退出（CloseToTray 开着时 OnClosing 会拦截普通 Close）。
     /// 返回 false = 目标目录不可写（多为装在 Program Files 且未提权），未退出、未安装。
@@ -249,26 +319,11 @@ public static class UpdateService
         }
         var pid = Environment.ProcessId;
         var bat = Path.Combine(Path.GetTempPath(), $"traetool_update_{pid}.bat");
+        // 单文件包安装时清理旧目录模式残留的程序文件（覆盖成功后才清，见 BuildApplyScript）
+        var cleanStale = IsSingleFilePackage(stagingDir);
+        File.WriteAllText(bat, BuildApplyScript(pid, exe, stagingDir, appDir, cleanStale), Encoding.ASCII);
 
-        var sb = new StringBuilder();
-        sb.AppendLine("@echo off");
-        sb.AppendLine("setlocal");
-        AppendWaitForExit(sb, pid, exe);
-        sb.AppendLine($"set \"STG={stagingDir}\"");
-        sb.AppendLine($"set \"APP={appDir}\"");
-        sb.AppendLine("xcopy /s /e /y \"%STG%\\*\" \"%APP%\\\" >nul");
-        sb.AppendLine("if errorlevel 1 goto installfailed");
-        sb.AppendLine($"start \"\" \"{exe}\"");
-        sb.AppendLine("goto installdone");
-        sb.AppendLine(":installfailed");
-        sb.AppendLine($"start \"\" \"{exe}\" --update-failed");
-        sb.AppendLine(":installdone");
-        sb.AppendLine("endlocal");
-        sb.AppendLine("del \"%~f0\"");
-        // bat 必须纯 ASCII（避免 CN locale 下编码损坏）
-        File.WriteAllText(bat, sb.ToString(), Encoding.ASCII);
-
-        AppLog.Info("update", $"安装脚本已写入 {pid}→{appDir}，准备退出安装");
+        AppLog.Info("update", $"安装脚本已写入 {pid}→{appDir}{(!cleanStale ? "" : "（单文件包，覆盖后清理旧程序文件）")}，准备退出安装");
         ViewModels.AppServices.ForceExit = true;
         Process.Start(new ProcessStartInfo(bat) { UseShellExecute = true });
         System.Windows.Application.Current?.Shutdown();

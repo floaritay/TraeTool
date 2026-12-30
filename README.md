@@ -38,15 +38,17 @@ python -I tools\make_release.py                  # 目录模式（bin\Release �
 python -I tools\make_release.py --single-file    # 单文件模式（先 dotnet publish，见下）
 ```
 
-打包默认只保留 Windows 原生库（`runtimes/win-*/`）：完整 `runtimes/` 未压缩约 24.5 MB，其中只有 `win-*` 会在 Windows 上加载，其余会让更新包大出数倍。需要完整 `runtimes/` 时加 `--all-runtimes`。
+打包默认只保留 Windows 原生库（`runtimes/win-*/`）：完整 `runtimes/` 未压缩约 24.5 MB，其中只有 `win-*` 会在 Windows 上加载，其余会让更新包大出数倍。需要完整 `runtimes/` 时加 `--all-runtimes`（仅目录模式）。
 
-单文件发布使用 `TraeTool/Properties/PublishProfiles/win-x64-singlefile.pubxml`（框架依赖，目标机需装 .NET 8 桌面运行时）：
+单文件模式产出 `dist/TraeTool-<ver>-singlefile.zip`：解压后根目录**只有一个 `TraeTool.exe`**（约 158 MB，内置 .NET 8 与 WPF 运行时，**目标机无需预装 .NET**），带同名 `.sha256`。自包含单文件发布配置 `TraeTool/Properties/PublishProfiles/win-x64-singlefile.pubxml`（`SelfContained=true`、`PublishSingleFile=true`、`IncludeNativeLibrariesForSelfExtract=true`、不裁剪）：
 
 ```powershell
 dotnet publish TraeTool\TraeTool.csproj -p:PublishProfile=win-x64-singlefile
 ```
 
-启动参数：`--page=dashboard|accounts|checkin|switch|usage|proxy|gateway|settings` 指定默认页；`--wizard-preview` 向导演示；`--selftest-update=<feed>` / `--selftest-import` 内部自检。
+单文件只解决 .NET 运行时与原生库自解压；**WebView2 运行时仍是系统组件**（Win10/11 通常自带，缺失时登录页不可用）。自动更新优先选用带校验和的资产，普通包与单文件包可同时发布；从旧的「目录模式」安装原地升级到单文件包时，安装脚本会在覆盖成功后清理旧目录遗留的 dll/runtimes，避免新 exe 加载到过期程序集。
+
+启动参数：`--page=dashboard|accounts|checkin|switch|usage|proxy|gateway|settings` 指定默认页；`--wizard-preview` 向导演示；`--selftest-update=<feed>` / `--selftest-import` 内部自检；`--selftest-runtime=<file>` 初始化后写 marker 并退出（CI 在剥离 .NET 运行时的环境验证自包含启动）。
 
 ## 数据位置
 
